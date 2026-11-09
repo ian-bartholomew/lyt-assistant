@@ -126,8 +126,8 @@ Scope: every `.md` file in the vault outside `meetings/`, including `raw/`, plus
 
 ### Steps (`--apply`)
 
-1. Refuse to run if no legacy folders exist, or if `meetings/YYYY/` folders already exist.
-2. Back up `meetings/`, `.lyt-assistant/_action-item-state.json`, `~/.local/share/lyt-assistant/state.json` and every file the link rewrite will touch into one timestamped archive under `~/.local/share/lyt-assistant/backups/`. Stop if the backup fails. The archive is the only remaining copy of the recordings.
+1. Refuse to run if no legacy folders exist, if `meetings/YYYY/` folders already exist, or if Obsidian is running (`pgrep -x Obsidian`). An open Obsidian can rewrite `.obsidian/workspace.json` and re-index during the move.
+2. Check that the backup location has room for the archive: about 1.9 GB today, since the recordings don't compress. Then back up `meetings/`, `.lyt-assistant/_action-item-state.json`, `~/.local/share/lyt-assistant/state.json` and every file the link rewrite will touch into one timestamped archive under `~/.local/share/lyt-assistant/backups/`. Stop if the backup fails. The archive is the only remaining copy of the recordings.
 3. Build the whole new tree in a staging folder, `meetings/.migrating/`.
 4. Verify the staging tree:
    - every legacy folder has exactly one summary in it;
@@ -138,14 +138,17 @@ Scope: every `.md` file in the vault outside `meetings/`, including `raw/`, plus
 6. Move the staging tree into place and delete the legacy folders.
 7. Verify that no old path remains anywhere in scope.
 
-If anything fails at steps 3 to 7, restore every touched file and `meetings/` from the backup and exit non-zero. The vault then ends up exactly as it started. `--rollback <archive>` does the same restore by hand.
+If anything fails at steps 3 to 7, roll back and exit non-zero:
+- delete `meetings/.migrating/` and any `meetings/YYYY/` folders;
+- restore `meetings/` from the archive;
+- restore every touched file and both state files. The vault then ends up exactly as it started. `--rollback <archive>` does the same restore by hand.
 
 ## Rollout order
 
 Do this in one sitting, with no `/start-of-day` or `/end-of-day` run in between:
 
-1. Merge and release lyt-assistant, then update the plugin.
-2. Merge the dotfiles skill changes.
+1. Merge and release lyt-assistant (PR 1), then update the plugin.
+2. Merge the dotfiles skill changes (PR 2). Merge this only after the plugin update, never before, because the dotfiles skills assume the new layout.
 3. Close Obsidian, run the dry run, review it, then run `--apply`.
 4. Reopen Obsidian and spot-check a few days and a few wiki links.
 
