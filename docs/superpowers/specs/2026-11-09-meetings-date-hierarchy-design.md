@@ -25,7 +25,7 @@ meetings/
   - Two folders (`2026-04-06-load-perf-environment-kickoff`, `2026-04-08-rashif-load-testing`) also have a `summary-project_kickoff.md`. That second summary is dropped (Ian's decision).
   - A folder whose only summary is another template (`summary-standup.md`, `summary-sprint_planning.md`, `summary-brainstorming.md`) keeps that one.
 - One transcript per meeting, named `<slug>.transcript.md`. Two folders have two transcripts (`2026-04-08-rashif-load-testing`, `2026-04-14-karpenter`). They keep the `transcript-openai_whisper-large-v3-*` file and drop `transcript-medium.md` (my call: the larger model is the more accurate transcript).
-- Recordings (`recording.flac`, `.mp3`, `.wav`, 1.8 GB), dropped transcripts, dropped summaries and every `memos.md` are deleted. That includes the one non-empty memo, `2026-04-29-cicd-onboarding/memos.md` (Ian's decision). All of it survives in the backup.
+- Recordings (`recording.flac`, `.mp3`, `.wav`, 1.8 GB), dropped transcripts, dropped summaries and every `memos.md` are deleted. That includes the one non-empty memo, `2026-04-29-cicd-onboarding/memos.md` (Ian's decision). All of it survives in the pre-migration clone (see Rollback).
 - A meeting with a transcript but no summary (7 today) gets a stub `<slug>.md` that holds only frontmatter, so every meeting still has one file to click.
 - Same-day name collisions keep the existing rule: append `-{first 8 chars of meeting_uuid, dashes removed, lowercased}` to the slug. No collisions exist today.
 
@@ -50,18 +50,19 @@ The rule for each entry: if the stored hash equals the hash of the file **before
 ## Goals
 
 - New meetings are written in the new layout.
-- All 298 existing meetings are migrated in one pass, after a full backup.
+- All 298 existing meetings are migrated in one pass, after the vault and state dir are cloned.
 - Every reader works against the new layout.
 - Links into meetings from anywhere in the vault keep resolving.
 
 ### Definition of done
 
-All of these pass on the real vault after `--apply`. Each is a command whose output gets compared to the value captured before migration:
+Baselines are captured with the old 2.18.x code before anything ships (Rollout step 1). After `--apply`, the same commands run with the new code, and each result must match:
 
-- `compile-meetings.py --dry-run` and `compile.py --dry-run` report nothing to compile (or exactly what they reported before).
-- `meeting_action_items.py` lists the same set of pending item keys as before.
-- Meeting count is 298 before and 298 after. Every kept transcript is byte-identical to its source.
-- Every rewritten link resolves to a file that exists.
+- `compile-meetings.py --dry-run` and `compile.py --dry-run` report the same to-compile set as the baseline (nothing new).
+- `meeting_action_items.py list --since 2000-01-01` returns the same set of pending item keys as the baseline. That covers every meeting, not just the last-run window.
+- The meeting count is the same before and after, and every kept transcript is byte-identical to its source.
+- Every rewritten link resolves to an existing file.
+- One real `meeting-ingest` run on the new layout finds no duplicates of migrated meetings.
 
 ## Non-goals
 
@@ -105,6 +106,7 @@ All of these pass on the real vault after `--apply`. Each is a command whose out
   - The Step 6 report links each meeting by its full summary path, not `[[folder-name]]` (my call: the bare form never resolved in Obsidian).
 - `skills/ingest/SKILL.md`, `skills/meeting-action-items/SKILL.md`, `lib/agents-schema.md`: update the layout descriptions and examples.
 - New `scripts/migrate-meetings-layout.py` (below), with tests against a fixture vault that covers every case above: two summaries, two transcripts, no summary, other template name, raw/ links, and a dangling link.
+- `scripts/flush.py` and `scripts/compile.py` exit straight away if the migration lock file (`<state dir>/migration.lock`) exists. That stops the session-end and pre-compact hooks (which spawn `flush.py`, which spawns `compile.py`) from writing `state.json` mid-migration.
 - Version bump and CHANGELOG entry. The change only takes effect after a release and a plugin update.
 - A follow-up release about 30 days after the migration removes `migrate-meetings-layout.py`, the legacy-folder errors and guards, and the vendored legacy helpers.
 
@@ -122,9 +124,11 @@ Each skill that reads meetings first checks for legacy `meetings/YYYY-MM-DD-*` f
 
 ## Migration script
 
-`scripts/migrate-meetings-layout.py`. It's run from the lyt-assistant checkout (`uv run python scripts/migrate-meetings-layout.py`), not from the plugin cache, so it doesn't depend on which plugin version is installed.
+`scripts/migrate-meetings-layout.py`. It's run from the lyt-assistant checkout in a plain terminal (not inside a Claude session, whose hooks would fire). It doesn't depend on the installed plugin version.
 
-The default is a dry run. It starts with summary counts, each next to its expected value, so the plan can be judged at a glance. The expected values today are: 298 meetings moved, 2 summaries dropped, 2 transcripts dropped, 7 stubs written, about 250 link rewrites, 36 state hashes refreshed, plus a count of ignored references. After the counts come the details: per-meeting moves, every file dropped, link rewrites per file, state entries refreshed, and ignored references with the reason. The dry run is also saved as `plan.json` next to the backup. `--apply` does it.
+`--vault` and `--state-dir` are required flags with no defaults, so a rehearsal can never touch the real vault by accident. The script also refuses to run if `MEMORY_VAULT_DIR` or `LYT_STATE_DIR` is set to something other than those flags.
+
+Every run starts with a pre-scan that computes the expected counts from the vault itself: meetings, summaries and transcripts dropped, stubs, link rewrites per file, state hashes to refresh, and ignored references. The dry run (the default) prints those counts first, then the details, and saves the whole plan as `plan.json` in `<state dir>/migration/`. `--apply` recomputes the plan and refuses if it differs from the saved `plan.json`, so what runs is exactly what was reviewed. Each run appends to `<state dir>/migration/migration.log`.
 
 ### Frozen legacy helpers
 
@@ -132,79 +136,84 @@ The same release replaces `meeting_hash` and `read_meeting_metadata` in `utils.p
 
 ### What counts as an old path
 
-Before anything changes, the script snapshots every legacy meeting ID and builds the full old-to-new path map. It saves both in the journal (below). A reference is "old" only if it names an ID in that snapshot. These match:
+The pre-scan snapshots every legacy meeting ID and builds the full old-to-new path map. A reference is "old" only if it matches one of these patterns **and** names an ID in that snapshot:
 
 - `meetings/<id>/summary-<anything>.md`, and the same without `.md` (the wikilink form);
 - `meetings/<id>/transcript-<anything>.md`;
 - `meetings/<id>/` and `meetings/<id>`;
 - a bare `[[<id>]]` or `[[<id>|label]]`.
 
-Each is rewritten to the new summary path (or the transcript path, for transcript links). Links are written as full vault paths, so they resolve whatever Obsidian's link-format setting is. Headings and block anchors (`#...`, `^...`) are kept. Links to a dropped file (a kickoff summary, a medium transcript) point at the kept summary or transcript. If a `compiled_from` list ends up with the same path twice, collapse the duplicates.
+Each is rewritten to the new summary path (or the transcript path, for transcript links), written as a full vault path so it resolves whatever Obsidian's link-format setting is. Headings and block anchors (`#...`, `^...`) are kept when the target file has them. A link redirected from a dropped file (a kickoff summary, a medium transcript) to the kept one loses any anchor the kept file doesn't have, and the dry run lists each one. If a `compiled_from` list ends up with the same path twice, collapse the duplicates.
 
-Strings that look like old paths but name no ID in the snapshot are left alone and listed in the dry run. Examples: the already-dangling `wiki/_log.md:7385` link to `2026-09-28-interview-debrief-henry-canivel`, glob mentions like `meetings/2026-07-30-*/`, and test-fixture paths in `docs/superpowers/plans/`. They don't count against verification.
+Left alone, and listed in the dry run as ignored: strings that name no snapshot ID (the already-dangling `wiki/_log.md:7385` link, glob mentions like `meetings/2026-07-30-*/`, test-fixture paths in `docs/superpowers/plans/`), and bare IDs in prose that aren't links (for example `(2026-08-17-platform-standup` in `_log.md`).
 
-Scope: every `.md` file in the vault, including `raw/` and the meeting files themselves (summaries can link to other meetings), plus `.obsidian/workspace.json`.
+Scope: every `.md` file in the vault, including `raw/` and the meeting files themselves (summaries can link to other meetings), plus `.obsidian/workspace.json`. The vault has no `.canvas` files, and no other `.obsidian` file references meetings.
 
 ### Steps (`--apply`)
 
 1. **Preconditions.** Refuse to run if:
    - no legacy folders exist, or `meetings/YYYY/` folders already exist;
-   - a journal from an earlier run exists (a partial run: tell the user to run `--rollback`);
    - Obsidian is running (`pgrep -x Obsidian`);
-   - a compile, flush or action-items process is running.
+   - a `flush.py`, `compile.py` or `compile-meetings.py` process is running (`pgrep -f`);
+   - the clone from Rollout step 2 doesn't exist next to the vault.
 
-   Then take a lock file in the state dir for the whole run.
-2. **Backup.** Check that there's room for the archive (about 1.9 GB today, since the recordings don't compress). Archive `meetings/`, `.lyt-assistant/_action-item-state.json`, `~/.local/share/lyt-assistant/state.json` and every file the link rewrite will touch into one timestamped archive under `~/.local/share/lyt-assistant/backups/`. Then verify it: list it, compare a SHA-256 of every archived file with the original, and test-extract it to a temp dir. Stop if any check fails. The archive is the only remaining copy of the recordings outside Obsidian Sync's version history. It's kept until Ian deletes it, and the final report reminds him to after 30 days.
-3. **Journal.** Write `journal.json` next to the archive: the ID snapshot, the path map, the list of files to be touched with their pre-migration SHA-256, and the step reached. Update it after each step.
-4. **Stage.** Build the whole new tree in `meetings/.migrating/`.
-5. **Verify the stage:**
-   - 298 legacy IDs map to 298 staged summaries;
+   Then create `<state dir>/migration.lock` for the rest of the run. `flush.py` and `compile.py` honor it.
+2. **Write.** In place, write every new summary and transcript in its final form, with the link rewrites inside them already applied. Rewrite links in every other in-scope file. Delete the legacy folders.
+3. **Verify the files:**
+   - the meeting count matches the pre-scan;
    - every summary parses as YAML frontmatter;
-   - `meeting_uuid` is present wherever the old metadata had one;
-   - the `date` and `source` from metadata and from the summary agree (they do today; stop on any conflict);
-   - every staged transcript is byte-identical to its source.
-6. **Rewrite.** Write the link rewrites and the state-hash refreshes. State files are written atomically (write a temp file, then rename).
-7. **Promote.** Move the staging tree into place and delete the legacy folders.
-8. **Verify the result:**
-   - no reference to any snapshot ID remains in scope;
-   - every rewritten link resolves to an existing file;
-   - every key in `meetings_ingested` and the action-item state maps to an existing meeting.
+   - every metadata field from `_metadata.json` and the old summary frontmatter is present with an equal value;
+   - every summary body is unchanged apart from link rewrites;
+   - every kept transcript is byte-identical to its source;
+   - rewrites done equal rewrites planned, and every rewritten link resolves to an existing file;
+   - no reference matching the patterns above names a snapshot ID.
+4. **Refresh hashes.** Compute the refreshed state hashes from the final bytes. Write `state.json` atomically (temp file, then rename). Check that every key in `meetings_ingested` and the action-item state maps to an existing meeting.
+5. **Finish.** Write the report (counts, clone paths) to the migration log and remove the lock.
 
-   On success, write the final report (counts, plus the backup path and its delete-after date) and remove the journal.
+On any failure the script stops, removes the lock, and prints the exact commands to restore from the clone. It never tries to repair a partial state itself.
 
 ### Rollback
 
-If anything fails at steps 4 to 8, roll back automatically and exit non-zero:
+Rollout step 2 makes APFS clones (`cp -c -R`) of the vault and the state dir before `--apply`: `~/Documents/Work.pre-meetings-<ts>` and `~/.local/share/lyt-assistant.pre-meetings-<ts>`. Clones are instant and byte-exact, and they take no extra space until files diverge. They also hold the recordings.
 
-- delete `meetings/.migrating/` and any `meetings/YYYY/` folders;
-- restore `meetings/` from the archive;
-- restore every touched file and both state files.
+To roll back, swap each clone into place with two `mv` commands each (current → `.failed-<ts>`, clone → original name). The script prints these on failure, and the doc for the rollout lists them too. Rollback is meant for the same sitting. Restoring days later would throw away notes, compiles and triage done since, so after that point fix forward instead.
 
-The vault then ends up exactly as it started.
+Code rollback: reinstall lyt-assistant 2.18.2, and confirm the exact `claude plugin` command during the rehearsal. Then `git revert` the dotfiles skill change. New-layout code against an old-layout vault stops loudly, thanks to the legacy-folder errors, so nothing silently skips meetings in between.
 
-`--rollback` does the same by hand, from the journal. It's for a crash or kill that skipped the automatic rollback, or for changing your mind soon after. It refuses if either state file, or any meeting under `meetings/YYYY/`, has changed since the migration (compared with the hashes in the journal and report), because restoring would wipe out work done since. `--rollback --force` overrides that refusal.
-
-Code rollback: reinstall lyt-assistant 2.18.x (`claude plugin` at that version), then `git revert` the dotfiles skill change. New-layout code against an old-layout vault stops loudly, thanks to the legacy-folder errors, so nothing silently skips meetings while this happens.
+The clones are deleted by hand after 30 days. A Todoist reminder is created as part of the rollout.
 
 ### Tests
 
-Run against a fixture vault that covers every case above: two summaries, two transcripts, no summary, another template name, raw/ links, links inside meeting files, anchors, a dangling link, and a bare `[[<id>]]`. Add failure-injection tests that make steps 4, 6 and 7 fail, and a test for a leftover journal. Each must end with the vault byte-identical to the start, or with step 1 refusing and pointing at `--rollback`.
+Run against a fixture vault that covers: two summaries, two transcripts, no summary, another template name, `raw/` links, links inside meeting files, anchors (kept and dropped), a dangling link, a bare `[[<id>]]`, and a bare ID in prose. Also test that each precondition refuses, that `--apply` refuses a changed plan, and that the frozen `meeting_hash` reproduces real stored hashes.
 
 ## Rollout order
 
-The whole sequence takes about an hour, and runs in one sitting with no `/start-of-day` or `/end-of-day` in between. `wiki-health` only runs Mondays at 09:00.
+The whole sequence takes about an hour, in one sitting from a plain terminal, with no `/start-of-day` or `/end-of-day` in between.
 
-0. **Rehearse.** Make an APFS clone of the vault and the state dir (`cp -c -R`), point `LYT_STATE_DIR` and the vault path at the clone, and run `--apply` plus every check in "Definition of done" there. Fix anything it finds before touching the real vault.
-1. **Checkpoint.** Commit the vault in git. The vault already has unrelated uncommitted changes, so this is a checkpoint commit, not a clean-tree gate. `git mv` isn't needed, because git detects the renames.
-2. **Pause sync.** The vault syncs through Obsidian Sync. Close Obsidian on every other device (phone included) once it has finished syncing, so none of them pushes the old layout back. Then close desktop Obsidian.
-3. **Ship code.** Merge and release lyt-assistant (PR 1), then update the plugin. Merge the dotfiles skill changes (PR 2), then `git pull` in `~/.dotfiles` (stow symlinks make that live). `~/.dotfiles` currently has uncommitted changes on `main`, so stash or commit those first. Only merge PR 2 after the plugin update.
-4. **Migrate.** Run the dry run, check the counts against the expected values, then run `--apply`. Do this right after step 3, so the plugin and the vault are out of step for minutes, not hours.
-5. **Verify.** Run every check in "Definition of done" and compare with the before values.
-6. **Vault docs.** Update the "Meeting Notes" section and the folder table in the vault's `CLAUDE.md` and `AGENTS.md`, then commit the vault.
-7. **Resume sync.** Open desktop Obsidian, let it finish syncing, then open it on the other devices.
+0. **Rehearse.** Clone the vault and the state dir (`cp -c -R`) to scratch paths, then run with every override pointed at the scratch copies:
+
+   ```
+   export MEMORY_VAULT_DIR=<scratch vault> LYT_STATE_DIR=<scratch state>
+   uv run python scripts/migrate-meetings-layout.py --vault <scratch vault> --state-dir <scratch state>
+   uv run python scripts/migrate-meetings-layout.py --vault <scratch vault> --state-dir <scratch state> --apply
+   ```
+
+   Then run every "Definition of done" check against the scratch copies (`meeting_action_items.py --vault <scratch vault> ...`), and confirm the plugin downgrade command. Delete the scratch copies afterwards.
+1. **Baseline.** With 2.18.x still installed, run the "Definition of done" commands against the real vault and save their output.
+2. **Clone and pause sync.** Turn off Obsidian Sync in the settings on every other device (phone included). Closing the app isn't enough, because mobile can sync in the background. Close desktop Obsidian. Make the two APFS clones (see Rollback).
+3. **Ship code.**
+   - Merge and release lyt-assistant (PR 1), then update the plugin.
+   - In `~/.dotfiles`, commit or stash the uncommitted changes on `main` and remove `end-of-day/SKILL.md.orig`.
+   - Merge the dotfiles skill PR (PR 2) with `gh pr merge --squash --admin` (signed-commit ruleset), then `git pull` in `~/.dotfiles` (stow symlinks make that live).
+   - Only merge PR 2 after the plugin update.
+4. **Migrate.** Dry run, check the counts, then `--apply` with `--vault ~/Documents/Work --state-dir ~/.local/share/lyt-assistant`. Do this right after step 3, so the code and the vault are out of step for minutes, not hours.
+5. **Verify.** Run the "Definition of done" commands and compare them with the step 1 baseline. Run `meeting-ingest` once.
+6. **Vault docs.** Update the "Meeting Notes" section and the folder table in the vault's `CLAUDE.md` and `AGENTS.md`, and add `*.wav` to the vault `.gitignore`. Commit only these paths plus `meetings/`, not the vault's unrelated dirty files.
+7. **Resume sync.** Open desktop Obsidian and let it finish syncing. Then turn sync back on for the other devices one at a time. Afterwards, re-run the legacy-folder check to confirm no device pushed old folders back.
+8. **Reminders.** Create Todoist reminders for deleting the clones and for the follow-up removal release, both 30 days out. Cut that release only once step 7 has passed on every device.
 
 ## Left to the builder
 
 - Frontmatter key order when merging. Keep the existing summary keys and add the metadata keys unchanged.
 - YAML library: whatever the repo already uses or the standard library allows.
-- Exact regexes for the link rewrite, as long as step 8 proves no old reference remains and every rewritten link resolves.
+- Exact regexes for the link rewrite, as long as step 3 proves no old reference remains and every rewritten link resolves.
