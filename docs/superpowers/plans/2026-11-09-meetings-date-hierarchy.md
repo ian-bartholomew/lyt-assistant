@@ -26,12 +26,15 @@
 ## Decisions made while planning (not in the spec)
 
 1. **Layout module is `scripts/meetings.py`, not `utils.py`.** `meeting_action_items.py` runs as plain `python3` with an explicit `--vault` and can't import `utils.py` (which imports `config.py`). `utils.py` keeps thin wrappers bound to `MEETINGS_DIR`.
-2. **No YAML library at runtime.** Frontmatter values are written plain only when no YAML 1.1 reader could mistype them, otherwise as JSON (JSON is valid YAML flow syntax). The reader also accepts block lists (`key:` then `- item`), which is what Obsidian writes if Ian edits a property. The migration refuses source frontmatter it can't parse exactly, and the rehearsal cross-checks every migrated summary with real PyYAML (`uv run --with pyyaml`), so the hand-rolled code never gets the last word.
+2. **No YAML library at runtime.** Frontmatter values are written plain only when no YAML 1.1 reader could mistype them, otherwise as JSON (JSON is valid YAML flow syntax). The reader also accepts block lists (`key:` then `- item`) and one-level block maps (`key:` then `  k: v`), which is what Obsidian writes if Ian edits a property, and decodes `''` inside single-quoted values. The migration refuses source frontmatter it can't parse exactly, and the rehearsal cross-checks every migrated summary with real PyYAML (`uv run --with pyyaml`), so the hand-rolled code never gets the last word.
 3. **`meeting_uuid` is optional in `write_meeting()`.** 38 meetings (verified count) have no UUID. It's only required when a collision needs the suffix; `meetings.py write` (the ingest path) still requires it, per the spec.
 4. **`--rehearsal` flag on the migration.** The rehearsal runs from a Claude session with Obsidian open, so the process preconditions would always refuse. `--rehearsal` skips only the process check, and refuses outright if `--vault` or `--state-dir` resolves to the real vault or state dir. A separate `--check-preconditions` flag runs only the process check, takes no lock and writes nothing, so the check itself can be proven from a live session.
-5. **Version 3.0.0, in its own release PR.** The layout change breaks old vaults, so it's a major bump. Following the repo's convention (`ee95273 chore(release): 2.18.2`), the version bump and CHANGELOG entry go in a separate `chore(release): 3.0.0` PR after PR 1. The release also carries the unreleased #40, so rolling back to 2.18.2 also drops the Codex transcript extraction.
-6. **Process check uses `ps`, not `pgrep`.** macOS `pgrep` skips its own ancestors (verified: `pgrep -x claude` from this session doesn't list its parent `claude`, PID 25957). The check parses `ps -axo pid=,comm=,args=` in Python instead.
-7. **Plugin auto-update goes off before PR 1 merges.** `~/.claude/plugins/known_marketplaces.json` has `autoUpdate: true` for `ian-bartholomew-lyt-assistant` today (verified), which would push 3.0.0 to every session before the sitting. The spec assumed it was off. It goes back on after the sitting.
+5. **Version 3.0.0, in its own release PR.** The layout change breaks old vaults, so it's a major bump. Following the repo's convention (`ee95273 chore(release): 2.18.2`), the version bump and CHANGELOG entry go in a separate `chore(release): 3.0.0` PR. It stays unmerged until sitting step 5, right before the plugin update, so main never carries 3.0.0 while the vault is legacy (the marketplace is GitHub `ian-bartholomew/lyt-assistant`, so main HEAD is what installs). Aborting the sitting means leaving it unmerged. The release also carries the unreleased #40, so rolling back to 2.18.2 also drops the Codex transcript extraction.
+6. **Process check uses `ps`, not `pgrep`.** macOS `pgrep` skips its own ancestors (verified: `pgrep -x claude` from this session doesn't list its parent `claude`, PID 25957). The check runs two `ps` calls (`ps -axo pid=,comm=` and `ps -axo pid=,args=`) and joins them by PID in Python, because `comm` can contain spaces (`Obsidian Helper (Renderer)`).
+7. **Plugin auto-update goes off before PR 1 merges.** `~/.claude/plugins/known_marketplaces.json` has `autoUpdate: true` for `ian-bartholomew-lyt-assistant` today (verified), which would push 3.0.0 to every session before the sitting. The spec assumed it was off. Codex also runs lyt-assistant's hooks from its own marketplace clone (`~/.codex/config.toml`, verified), so the plugin is disabled there for the same window. Both go back on after the sitting.
+8. **The lock protects 3.0.0 writers, not the sitting.** During the apply the installed plugin is still 2.18.2, which ignores the lock. What protects the sitting is that Claude, Codex and Obsidian are closed and the process check confirms it. The lock matters after the plugin update: a stale lock from a failed apply stops 3.0.0 hooks and skills from writing to a half-restored tree.
+9. **No off-volume backup (Ian's call).** Time Machine has no destination (`tmutil destinationinfo`: "No destinations configured", verified). Ian chose to rely on the same-disk APFS clones only; the spec records that as an accepted risk.
+10. **Migration log lives outside both swapped trees.** `plan.json` and `migration.log` go to `~/.local/share/lyt-assistant-migration/` (`--log-dir`, default that path), so a restore that moves the state dir aside doesn't take the audit trail with it.
 
 ## Review Focus
 
@@ -118,6 +121,13 @@ def test_parse_frontmatter_accepts_obsidian_block_lists(self):
 def test_parse_frontmatter_no_block_returns_empty(self):
     self.assertEqual(m.parse_frontmatter("# just a body\n"), {})
 
+def test_parse_frontmatter_obsidian_forms(self):
+    text = "---\nmeeting: 'Ian''s sync'\nspeaker_map:\n  SPEAKER_00: Ian\n  SPEAKER_01: Kareem\nmeeting_uuid: AB\n---\n"
+    fm = m.parse_frontmatter(text)
+    self.assertEqual(fm["meeting"], "Ian's sync")
+    self.assertEqual(fm["speaker_map"], {"SPEAKER_00": "Ian", "SPEAKER_01": "Kareem"})
+    self.assertEqual(fm["meeting_uuid"], "AB")
+
 def test_is_stub_and_summary_hash(self):
     stub.write_text(m.render_frontmatter({"date": "2026-11-09"}))
     self.assertTrue(m.is_stub(stub))
@@ -134,7 +144,7 @@ Expected: FAIL / ERROR, `scripts/meetings.py` doesn't exist.
 - [ ] **Step 3: Implement the module.**
   - `render_value`: emit a string plain iff it matches `^[A-Za-z][A-Za-z0-9./@+-]*$` and its lowercase isn't one of `y n yes no true false on off null none`, or it's a bare `^\d{4}-\d{2}-\d{2}$` date. Everything else (including every non-string) is `json.dumps(value, ensure_ascii=False)`. Colons, underscores, spaces and leading digits always get quoted.
   - Also produce `is_simple_frontmatter(block: str) -> bool`: True iff every line is `key: value` (value plain or JSON as above), or a `key:` followed only by `- item` lines. The migration uses it to refuse anything else.
-  - `parse_frontmatter`: per top-level line `key: value`, try `json.loads(value)`, else the stripped string (strip one pair of matching quotes if present). `key:` with an empty value followed by `- item` lines becomes a list of items parsed the same way. Any other line shape attaches its raw text to the previous key as a string; never raise.
+  - `parse_frontmatter`: per top-level line `key: value`, try `json.loads(value)`, else the stripped string (strip one pair of matching quotes if present; inside single quotes, `''` decodes to `'`). `key:` with an empty value followed by `- item` lines becomes a list of items parsed the same way; followed by indented `k: v` lines it becomes a dict of values parsed the same way. Any other line shape attaches its raw text to the previous key as a string; never raise.
   - `list_meetings` walks only `YYYY/MM/DD` directories (four, two, two digits), takes `*.md` files not ending in `.transcript.md`, and keeps those where `meeting_from_path` returns a `Meeting`.
 
 - [ ] **Step 4: Run and confirm pass**
@@ -159,12 +169,13 @@ Expected: all PASS.
 - Produces:
   - `class MeetingExistsError(FileExistsError)`
   - `write_meeting(meetings_dir: Path, date: str, slug: str, fields: dict, summary_body: str | None, transcript: str | None) -> Path`. Writes `render_frontmatter(fields) + (summary_body or "")` to the summary path, and `transcript` byte-for-byte (UTF-8) to the transcript path when not None. Raises `ValueError` for a bad `date` (`datetime.date.fromisoformat`) or a slug failing `SLUG_RE`. Creates parent dirs.
-    - Collisions: if the base summary path exists and its `meeting_uuid` equals `fields["meeting_uuid"]` (case-insensitive), raise `MeetingExistsError` (already ingested). Otherwise retry once with the collision suffix; the suffixed slug is re-checked against `SLUG_RE`. Raise `MeetingExistsError` if the suffixed path also exists or there's no UUID.
-    - Atomic write: write both files to temp files in the day folder (fsync each), `os.replace` the transcript first and the summary last. On any error before the summary replace, remove the temps and any transcript this call placed. A summary only exists once its transcript does, so `find-uuid` never sees half a meeting.
+    - Collisions: if the base summary path exists and its `meeting_uuid` equals `fields["meeting_uuid"]` (case-insensitive), raise `MeetingExistsError` (already ingested). Otherwise retry once with the collision suffix; the suffixed slug is re-checked against `SLUG_RE`. Raise `CollisionExhaustedError` if the suffixed path also exists or there's no UUID.
+    - Atomic, exclusive write: write both files to temp files in the day folder (fsync each). `os.replace` the transcript into place first, then publish the summary with `os.link(tmp, final)`, which fails with `FileExistsError` if another writer got there first (then: treat as a collision, re-run the collision rule once). On any error, remove the temps and the transcript only if this call placed it and no summary of the same name exists. A summary only exists once its transcript does, so `find-uuid` never sees half a meeting.
+  - `class CollisionExhaustedError(MeetingExistsError)`: raised when the suffixed path is also taken by a different UUID, or there's no UUID to suffix with.
     - A transcript with no matching summary (left by an interrupted earlier write) is overwritten, so a retry succeeds.
   - `find_meeting_by_uuid(meetings_dir: Path, uuid: str) -> Path | None` (case-insensitive, whitespace-stripped compare against `parse_frontmatter(summary)["meeting_uuid"]`; uses `list_meetings`, so it raises `LegacyLayoutError` on a legacy vault).
   - `main(argv: list[str] | None = None) -> int`, CLI:
-    - `meetings.py write --vault <path>`: JSON object on stdin with `date`, `slug`, `metadata` (object, must contain `meeting_uuid`), `summary_body` (string or null), `transcript` (string or null). `fields` = `metadata`. Prints the summary path. Exit 0 ok, 2 on `MeetingExistsError`, 1 on anything else (message on stderr).
+    - `meetings.py write --vault <path> --date D --slug S --meta-file M [--summary-file F] [--transcript-file T]`: `M` is a JSON object (must contain `meeting_uuid`) used as `fields`; `F` and `T` are read as UTF-8 text (absent means None). Files, not stdin, so the skill writes them with the Write tool and never puts a transcript inside a shell command. Prints the summary path. Exit 0 ok, 2 when the same UUID is already ingested (`MeetingExistsError`), 4 on `CollisionExhaustedError`, 3 when the migration lock is present (`exit_if_locked` on `$LYT_STATE_DIR`, default `~/.local/share/lyt-assistant`), 1 on anything else (message on stderr).
     - `meetings.py find-uuid --vault <path> <uuid>`: prints the path or nothing, exit 0; exit 1 on error (including `LegacyLayoutError`).
   - `meetings_dir` for the CLI is `<vault>/meetings`.
 
@@ -187,7 +198,11 @@ def test_write_meeting_same_uuid_raises_and_writes_nothing(self): ...
     # same uuid twice -> MeetingExistsError on the second; directory listing unchanged
 
 def test_write_meeting_third_distinct_collision_raises(self): ...
-    # uuid A at base, uuid B at suffixed path, uuid B' with the same first 8 hex -> MeetingExistsError
+    # uuid A at base, uuid B at suffixed path, uuid B' with the same first 8 hex -> CollisionExhaustedError
+
+def test_write_meeting_lost_race_becomes_collision(self): ...
+    # patch os.link to create the final summary (other writer) then raise FileExistsError
+    # -> the call lands on the suffixed path; the other writer's summary and transcript are untouched
 
 def test_write_meeting_failed_transcript_leaves_no_summary(self): ...
     # patch os.replace to raise on the first call -> no standup.md, no temp files left
@@ -211,9 +226,9 @@ def test_find_meeting_by_uuid_is_case_insensitive(self):
     self.assertIsNone(m.find_meeting_by_uuid(root, "nope"))
 
 def test_cli_write_and_find_uuid(self):
-    # subprocess: python3 scripts/meetings.py write --vault <v>, stdin JSON -> exit 0, stdout path
-    # same JSON again (same uuid) -> exit 2
-    # metadata without meeting_uuid -> exit 1
+    # subprocess: python3 scripts/meetings.py write --vault <v> --date ... --meta-file ... -> exit 0, stdout path
+    # same files again (same uuid) -> exit 2; a third distinct uuid with a taken suffix -> exit 4
+    # metadata without meeting_uuid -> exit 1; lock present in LYT_STATE_DIR -> exit 3, nothing written
     # find-uuid on written uuid -> stdout path, exit 0; unknown uuid -> "" and exit 0
     # find-uuid on a vault with a legacy folder -> exit 1
 ```
@@ -225,7 +240,7 @@ def test_cli_write_and_find_uuid(self):
 
 ---
 
-### Task 3: Migration lock honored by every writer
+### Task 3: Migration lock honored by 3.0.0 writers
 
 **Files:**
 
@@ -245,8 +260,9 @@ def test_cli_write_and_find_uuid(self):
   - `class MigrationLockedError(RuntimeError)`
 - `utils.save_state` raises `MigrationLockedError` when `lock_status(STATE_DIR) != "none"`, before writing.
 - `compile.py`, `compile-meetings.py`, `lint.py`, `query.py`: first line of `main()` is `exit_if_locked(STATE_DIR, "<filename>")`.
-- `flush.py main()`, right after reading `context_file` and `session_id`: if `lock_status(STATE_DIR) != "none"`, log at INFO (`live`) or ERROR (`stale`, message includes the lock path and the context file path), and `return` **without** unlinking the context file.
+- `flush.py main()`, right after reading `context_file` and `session_id`: if `lock_status(STATE_DIR) != "none"`, log at INFO (`live`) or ERROR (`stale`, message includes the lock path and the context file path), and `return` **without** unlinking the context file. These kept files are not replayed later: the migration report lists any it finds in the state dir, and Ian deletes them after the sitting.
 - `session-start.py`: when `lock_status(STATE_DIR) != "none"`, prepend one line to the injected context: `"WARNING: meetings migration lock present at <path> (<status>). Compile, flush and meeting state writes are paused until it's resolved."`
+- Scope, stated plainly: this lock stops 3.0.0 code. During the sitting the installed plugin is 2.18.2 and ignores it; closed processes plus the process check protect the apply (Decision 8). `meetings.py write` (Task 2) and `meeting_action_items.py apply` (Task 5) also check it.
 - Test isolation: no test may reach an LLM or the real vault. Every subprocess test sets `MEMORY_VAULT_DIR` and `LYT_STATE_DIR` to temp dirs, puts a temp dir first on `PYTHONPATH` holding a stub `claude_agent_sdk/__init__.py` that raises `RuntimeError("SDK called in test")` on import, and passes `timeout=60`. Tests that need `utils` under a different state dir run it in a subprocess, not via `importlib.reload`, because `config` resolves paths at import time.
 
 - [ ] **Step 1: Write the failing tests**
@@ -283,7 +299,7 @@ def test_session_start_warns_when_locked(self):
 - [ ] **Step 2: Run and confirm failure** (`uv run python -m unittest tests.test_migration_lock -v`).
 - [ ] **Step 3: Implement** the module, the seven entry-point edits and the session-start warning.
 - [ ] **Step 4: Run** `uv run python -m unittest discover -s tests -v`. Expected: all PASS, including `tests/test_transcript_hooks.py`.
-- [ ] **Step 5: Commit** `feat(state): add migration lock honored by every state writer`
+- [ ] **Step 5: Commit** `feat(state): add migration lock honored by 3.0.0 state writers`
 
 ---
 
@@ -324,7 +340,8 @@ def test_legacy_folder_exits_2(self):
     # vault/meetings/2026-11-09-old/ exists -> exit 2, "migrat" in stderr
 
 def test_prompt_uses_new_summary_path(self):
-    # import compile-meetings via importlib with env set; call _build_meeting_prompt(...)
+    # in a subprocess (config caches paths at import): python -c that imports compile-meetings with env set,
+    # calls _build_meeting_prompt(...) and prints it
     # assert '  - "meetings/2026/11/09/a.md"' in prompt and "Source file: meetings/2026/11/09/a.md" in prompt
 ```
 
@@ -347,7 +364,7 @@ def test_prompt_uses_new_summary_path(self):
 
 - Consumes: Task 1, imported with `sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))` then `import meetings`.
 - `cmd_list`: iterate `meetings.list_meetings(vault / "meetings", since=start)`, skip stubs, `name = m.id`, read action items from `m.summary`. Everything downstream (keys, `meeting_dir`, description text) is unchanged. On `LegacyLayoutError`: message to stderr, return 2.
-- `cmd_apply`: before reading input or touching state, if `meetings.find_legacy_dirs(vault / "meetings")` is non-empty, message to stderr and return 2. `last_run` is therefore never advanced on a legacy vault.
+- `cmd_apply`: before reading input or touching state, if `meetings.find_legacy_dirs(vault / "meetings")` is non-empty, message to stderr and return 2. `last_run` is therefore never advanced on a legacy vault. Also before touching state: if `migration.lock` exists in `$LYT_STATE_DIR` (default `~/.local/share/lyt-assistant`), message and return 3. It imports `migration_lock` the same way it imports `meetings`.
 - New `extract_action_items_text(text: str) -> list[str]` holds the current parsing logic; `extract_action_items(summary_path)` becomes `return extract_action_items_text(summary_path.read_text(encoding="utf-8", errors="replace"))`. The migration calls the text version on in-memory bodies.
 
 - [ ] **Step 1: Write the failing tests** (add to the existing file; existing tests must keep passing against the moved fixture):
@@ -355,6 +372,9 @@ def test_prompt_uses_new_summary_path(self):
 ```python
 def test_list_legacy_folder_exits_2():
     # copy fixture vault, mkdir meetings/2026-06-03-old -> list exits 2, "migrat" in stderr
+
+def test_apply_exits_3_when_locked():
+    # LYT_STATE_DIR=<tmp> with migration.lock -> apply exits 3; state file byte-identical
 
 def test_apply_legacy_folder_exits_2_and_keeps_last_run():
     # copy fixture vault, mkdir legacy folder, run apply --dry-run with empty payload
@@ -389,7 +409,7 @@ def test_list_keys_unchanged_after_layout_move():
   - `class Refusal(Exception)`
   - `legacy_meeting_hash(legacy_dir: Path) -> str` and `legacy_read_metadata(legacy_dir: Path) -> dict`: frozen copies of the 2.18.2 `utils.meeting_hash` / `read_meeting_metadata` (see `git show 853eadf:scripts/utils.py`, lines 225-246).
   - `@dataclass(frozen=True) class Target: summary: str; transcript: str | None; dropped_summaries: frozenset[str]; dropped_transcripts: frozenset[str]; summary_anchors: frozenset[str]; transcript_anchors: frozenset[str]`. `summary` and `transcript` are vault-relative paths without `.md` (`meetings/2026/04/06/kickoff`, `meetings/2026/04/06/kickoff.transcript`). `dropped_*` are legacy file stems (`summary-project_kickoff`, `transcript-medium`). Anchors are lowercased heading texts plus `^block` ids of the kept file.
-  - `rewrite_links(text: str, id_map: dict[str, Target]) -> tuple[str, list[dict]]`. Each returned dict: `{"old", "new", "line", "anchor_dropped": bool}`. The same rendering function (`render_frontmatter`) that `write_meeting` uses builds every migrated summary, so migrated and newly ingested files have the same shape.
+  - `rewrite_links(text: str, id_map: dict[str, Target]) -> tuple[str, list[dict]]`. Each returned dict: `{"old", "new", "line", "col", "anchor_dropped": bool}` (`col` is the 0-based start of `new` in the rewritten line), applied left to right. The same rendering function (`render_frontmatter`) that `write_meeting` uses builds every migrated summary, so migrated and newly ingested files have the same shape.
   - `find_old_references(text: str, ids: set[str]) -> list[str]` (same patterns, used by verification).
   - `build_plan(vault: Path, state_dir: Path) -> tuple[dict, dict[str, bytes]]`: the JSON-able plan and the final bytes of every file to write, keyed by vault-relative path.
   - `plan_json(plan: dict) -> str`: `json.dumps(plan, sort_keys=True, indent=2, ensure_ascii=False) + "\n"`.
@@ -401,7 +421,7 @@ def test_list_keys_unchanged_after_layout_move():
 - `rewrites`: `{relpath: [rewrite dicts]}`; `ignored`: `[{file, line, text, reason}]`; `anchors_dropped`: count plus entries.
 - `action_item_moves`: `[{old_key, new_key}]`.
 - `hash_refresh`: `[{state_key, entry, before, after}]`; `hash_unchanged_mismatch`: entries whose stored hash didn't match the pre-migration bytes; `frozen_hash_check`: `{"matched": n, "total": n}` over `meetings_ingested`.
-- `dirty_files`: in-scope files to be rewritten that `git -C <vault> status --porcelain` already reports (empty if not a git repo).
+- `dirty_files`: in-scope files to be rewritten that `git --no-optional-locks -C <vault> status --porcelain` already reports (the flag stops `git status` from rewriting `.git/index`, so the dry run writes nothing in the vault) (empty if not a git repo).
 - `source_sha256`: `{relpath: sha256}` for every file read or rewritten.
 - `counts`: meetings, summaries kept/dropped, transcripts kept/dropped, stubs, files rewritten, links rewritten, ignored, action-item moves, hashes refreshed.
 
@@ -410,14 +430,14 @@ def test_list_keys_unchanged_after_layout_move():
 - Summary choice: `summary-default.md` if present, else the only `summary-*.md`. Two non-default summaries and no default: `Refusal`.
 - Transcript choice: the only `transcript-*.md`; with two, the `transcript-openai_whisper-large-v3-*` one. Any other multi-transcript case: `Refusal`.
 - Summary fields: parsed summary frontmatter (order kept), then `_metadata.json` keys not already present (order kept). Final summary bytes = `render_frontmatter(fields) + rewrite_links(body)`. Stub = `render_frontmatter(metadata)` only.
-- Refusals (spec "Pre-scan refusals"): non-matching folder name; unknown file (allowed: `_metadata.json`, `summary-*.md`, `transcript-*.md`, `recording.*`, `memos.md`); same key in both with different parsed values; any duplicate destination path; any new-layout `meetings/YYYY/` folder already present; a summary frontmatter block where `is_simple_frontmatter` is False (names the file and line; 0 of 1461 real frontmatter lines today); any in-scope `[[summary-...]]` or `[[transcript-...]]` shortest-path link (0 in the vault today; refusing beats breaking them silently).
+- Refusals (spec "Pre-scan refusals"): non-matching folder name; unknown file (allowed: `_metadata.json`, `summary-*.md`, `transcript-*.md`, `recording.*`, `memos.md`, `.DS_Store`, which is listed in `deleted`); same key in both with different parsed values; any duplicate destination path; any new-layout `meetings/YYYY/` folder already present; a summary frontmatter block where `is_simple_frontmatter` is False (names the file and line; 0 of 1461 real frontmatter lines today); any in-scope `[[summary-...]]` or `[[transcript-...]]` shortest-path link (0 in the vault today; refusing beats breaking them silently).
 - Link patterns, with `ID = \d{4}-\d{2}-\d{2}-[a-z0-9-]+`, `<name> = [A-Za-z0-9_.-]+?` (lazy, so it ends before `.md`, `#`, `|`, `]`, `)`, a quote or whitespace), and lookbehind `(?<![\w.-])` before `meetings/`:
   - `meetings/<ID>/summary-<name>(\.md)?`, `meetings/<ID>/transcript-<name>(\.md)?`, each followed by a lookahead for `#`, `|`, `]`, `)`, `"`, `'`, whitespace or end of line, and optionally carrying `#heading` / `#^block` when inside `[[...]]`
   - `meetings/<ID>/` or `meetings/<ID>` followed by a char that isn't `[\w.-]` (so `meetings/<ID>/recording.flac` doesn't match);
   - `[[<ID>(#heading|#^block)?(|label)?]]`.
   - The ID must be in the snapshot, else the match goes to `ignored` (reason `unknown-id`).
 - Replacement: summary targets become `meetings/YYYY/MM/DD/<slug>` plus `.md` when the original had `.md` **or** wasn't inside `[[`. Folder links follow the same `.md` rule. Transcript links go to the transcript if the meeting has one, else the summary. Bare `[[<ID>...]]` becomes `[[meetings/YYYY/MM/DD/<slug>...]]`. Anchor rules are the same for path-form and bare links. A `#heading` or `#^block` is kept, except when the link came from a dropped file and the kept file lacks that heading (case-insensitive heading text match) or `^block` id. Then it's removed and counted in `anchors_dropped`. Text before `meetings/` (an absolute path prefix) is left as is.
-- `compiled_from` duplicates: in a YAML list under `compiled_from:`, remove later lines whose value equals an earlier one after rewriting.
+- `compiled_from` duplicates: in a YAML list under `compiled_from:`, remove later lines whose value equals an earlier one after rewriting. Each removal is recorded in the file's rewrite list as `{"deleted_line": <0-based line number in the original>, "text": <the original line, before rewriting>}`, so verification can put it back.
 - Scope: every `*.md` under the vault, walking with `followlinks=False` and skipping any path component starting with `.`; plus `.obsidian/workspace.json`; plus the kept summaries (rewritten inside their new bytes). Transcripts are never rewritten; old references inside them go to `ignored` (reason `transcript`). Files that aren't UTF-8 go to `ignored` (reason `undecodable`).
 - Action-item moves: for each kept summary, zip `extract_action_items_text` over the old and new body; where `normalize` differs, `key_for(id, old)` → `key_for(id, new)`, recorded only if the old key is in `.lyt-assistant/_action-item-state.json`.
 - Hash refresh: `meetings_ingested[<id>]`, comparing `legacy_meeting_hash` with the stored hash, after = `sha256(new summary bytes)[:16]`. For rewritten files, map the directory to the state key: `raw/daily` → `ingested`, `raw/daily_notes` (any depth) → `daily_notes_ingested`, `raw/clippings` → `clippings_ingested`, `raw/support_learnings` → `support_learnings_ingested`, `raw/internal_learnings` → `internal_learnings_ingested`, `raw/docs` → `docs_ingested`. Entry name = file basename; only direct children, except `daily_notes`. Refresh only when stored == `sha256(old bytes)[:16]`.
@@ -486,6 +506,13 @@ def test_refusals(self):
     # summary frontmatter with a folded scalar ("notes: >") or unquoted colon ("title: A: B"),
     # a [[summary-default]] shortest-path link -> each raises Refusal naming the folder or file
 
+def test_dedup_is_recorded(self):
+    plan, _ = mm.build_plan(vault, state)
+    self.assertEqual(sum("deleted_line" in r for r in plan["rewrites"]["wiki/concepts/a.md"]), 1)
+
+def test_ds_store_allowed(self):
+    # .DS_Store in a legacy folder -> no Refusal; listed in that meeting's "deleted"
+
 def test_link_name_stops_at_delimiters(self):
     # "[[meetings/<ID>/summary-default#Risks|r]]", "(meetings/<ID>/summary-default.md)",
     # '"meetings/<ID>/summary-default.md"' -> each rewritten with the delimiter kept intact
@@ -510,11 +537,11 @@ def test_link_name_stops_at_delimiters(self):
 
 - Consumes: Task 6 (`build_plan`, `plan_json`, `Refusal`).
 - Produces: `run_cli(argv: list[str], *, environ: dict, process_check: Callable[[], list[str]]) -> int` in `meetings_migration.py`; `migrate-meetings-layout.py` calls it with `os.environ` and `default_process_check`.
-- Flags: `--vault PATH` and `--state-dir PATH` (required), `--apply`, `--rehearsal`, `--check-preconditions`. `--apply` calls `apply(...)` from Task 8; until Task 8 lands it exits 1 with "not implemented". `--check-preconditions` prints the `process_check()` reasons, takes no lock, writes nothing, and exits 1 if there are any, else 0.
+- Flags: `--vault PATH` and `--state-dir PATH` (required), `--log-dir PATH` (default `~/.local/share/lyt-assistant-migration`, must not be inside the vault or state dir), `--apply`, `--rehearsal`, `--check-preconditions`. `--apply` calls `apply(...)` from Task 8; until Task 8 lands it exits 1 with "not implemented". `--check-preconditions` prints the `process_check()` reasons, takes no lock, writes nothing, and exits 1 if there are any, else 0.
 - Refuses (exit 1) when `--vault` or `--state-dir` is empty, relative, or not an existing directory, or when the two overlap (one resolves inside the other).
 - Refuses (exit 1) when `MEMORY_VAULT_DIR` or `LYT_STATE_DIR` is set and `Path(...).resolve()` differs from the flag.
 - `--rehearsal` refuses (exit 1) if the vault resolves to the real vault (`vault_dir` in `~/.local/share/lyt-assistant/vault-config.json`, else `~/Documents/Work`) or the state dir resolves to `~/.local/share/lyt-assistant`.
-- Dry run (default): prints `counts` first, then rewrites, ignored references, anchors dropped, action-item moves, hash refreshes, mismatches, `frozen_hash_check` and `dirty_files`. Writes `<state dir>/migration/plan.json` and appends one line per run to `<state dir>/migration/migration.log` (`<iso time> dry-run counts=<json>`). Exit 0, or 1 with the message on `Refusal`.
+- Dry run (default): prints `counts` first, then rewrites, ignored references, anchors dropped, action-item moves, hash refreshes, mismatches, `frozen_hash_check` and `dirty_files`. Writes `<log dir>/plan.json` and appends one line per run to `<log dir>/migration.log` (`<iso time> dry-run counts=<json>`). Exit 0, or 1 with the message on `Refusal`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -522,8 +549,9 @@ def test_link_name_stops_at_delimiters(self):
 def test_dry_run_writes_plan_and_log(self):
     rc = mm.run_cli(["--vault", v, "--state-dir", s], environ={}, process_check=lambda: [])
     self.assertEqual(rc, 0)
-    self.assertEqual((s / "migration/plan.json").read_text(), mm.plan_json(mm.build_plan(v, s)[0]))
-    self.assertIn("dry-run", (s / "migration/migration.log").read_text())
+    # run_cli gets "--log-dir", lg (a temp dir outside v and s)
+    self.assertEqual((lg / "plan.json").read_text(), mm.plan_json(mm.build_plan(v, s)[0]))
+    self.assertIn("dry-run", (lg / "migration.log").read_text())
     # vault bytes unchanged (hash every file before/after)
 
 def test_env_mismatch_refuses(self):
@@ -560,20 +588,20 @@ def test_rehearsal_refuses_real_paths(self):
 
 - Consumes: Task 3 (`migration_lock.acquire`, `release`), Task 6, Task 7.
 - Produces:
-  - `default_process_check(ps_output: str | None = None) -> list[str]`: the reasons to refuse, one per process, as `"<name> (pid <n>)"`. Reads `ps -axo pid=,comm=,args=` (or `ps_output` in tests) and parses it in Python. Refuses on any process whose executable basename, lowercased, is `claude` or `obsidian` or starts with `obsidian helper` / `claude helper`, and any process whose args contain `flush.py`, `compile.py`, `compile-meetings.py` or `meeting_action_items.py`. It excludes only its own PID (never the parent, so the launching Claude session is caught). This also matches the Claude desktop app, which must be closed for the sitting.
+  - `default_process_check(ps_output: tuple[str, str] | None = None) -> list[str]`: the reasons to refuse, one per process, as `"<name> (pid <n>)"`. Runs `ps -axo pid=,comm=` and `ps -axo pid=,args=` (or takes `(comm_output, args_output)` in tests) and joins them by PID, so a `comm` with spaces (`.../Obsidian Helper (Renderer)`) stays one field. Refuses on any process whose `comm` basename, lowercased, is `claude`, `codex` or `obsidian`, or starts with `obsidian helper` / `claude helper`; any process whose first `args` word has basename `claude` or `codex` (npm installs show `comm` as `node`); and any process whose args contain `flush.py`, `compile.py`, `compile-meetings.py`, `meeting_action_items.py` or `meetings.py write`. It excludes only its own PID (never the parent, so the launching Claude session is caught). This also matches the Claude desktop app, which must be closed for the sitting.
   - `apply(vault: Path, state_dir: Path, *, process_check: Callable[[], list[str]], ts_fn: Callable[[], str] = lambda: time.strftime("%Y%m%d-%H%M%S"), fail_at: str | None = None) -> int`. Tests pass a fixed `ts_fn`. `fail_at` is a test hook that raises at a named step (`"clone-state"`, `"write"`, `"verify"`, `"delete"`, `"refresh"`).
-  - `restore_commands(vault: Path, state_dir: Path, ts: str, completed: set[str]) -> list[str]`: built from the steps that actually finished, every path `shlex.quote`d. With both clones complete, the five commands from the spec's Rollback section, in order: `mv <vault> <vault>.failed-<ts>`, `mv <vault>.pre-meetings-<ts> <vault>`, the same pair for the state dir, then `rm <state dir>/migration.lock`. With no clone complete it returns `[]` (nothing changed). It never emits a `mv` for a clone that doesn't exist.
+  - `restore_commands(vault: Path, state_dir: Path, ts: str, completed: set[str]) -> list[str]`: built from the steps that actually finished, every path `shlex.quote`d. With both clones complete, the five commands from the spec's Rollback section, in order: `mv <vault> <vault>.failed-<ts>`, `mv <vault>.pre-meetings-<ts> <vault>`, the same pair for the state dir, then `rm -f <state dir>/migration.lock` (`-f` so the same list works as a rollback after a successful apply). With no clone complete it returns `[]` (nothing changed). It never emits a `mv` for a clone that doesn't exist.
 
 **Steps of `apply`** (spec "Steps (`--apply`)", in this order):
 
 1. `acquire` the lock (an existing lock: exit 1, the lock is left alone). Everything after this runs inside one `try`/`except BaseException`/`finally`, so no exit path skips the rules below.
 2. Preconditions: `process_check()` returns nothing (skipped under `--rehearsal`), legacy folders exist, no `meetings/YYYY/` folder, neither clone destination exists, and `plan_json(build_plan(...))` equals the saved `plan.json` byte for byte (missing file counts as a difference).
-3. Clone: `cp -c -pR <vault> <vault>.pre-meetings-<ts>` and the same for the state dir (`ts` = `%Y%m%d-%H%M%S`). Each clone is marked complete only after `cp` exits 0. Log both paths.
+3. Clone: `cp -c -pR <vault> <vault>.pre-meetings-<ts>` and the same for the state dir (`ts` = `%Y%m%d-%H%M%S`). Each clone is marked complete only after `cp` exits 0. Then set `"sync": false` in each clone's `.obsidian/core-plugins.json` (if present), so opening a clone in Obsidian by mistake can't push it to Sync. Log both paths.
 4. Write every entry of the outputs map (create parents; write to a temp file in the same dir, fsync it, then `os.replace`). Apply `action_item_moves` to the action-item state (same atomic write).
-5. Verify independently of the rewrite code. For each rewritten file, apply the recorded `rewrites` in reverse (`new` back to `old`, by line) to the written bytes and require the result to equal the legacy bytes exactly. For each meeting, the written body must reverse to the legacy summary body, the transcript bytes must equal the legacy transcript, and every legacy frontmatter and `_metadata.json` key must be present with an equal value. Every rewritten link's target exists. Any failure raises.
+5. Verify independently of the rewrite code. For each rewritten file, undo the recorded rewrites right to left by `line` and `col` (replace the `new` span with `old`), re-insert every `deleted_line` at its original line number, and require the result to equal the legacy bytes exactly. This proves the plan was applied as recorded and nothing else changed; it doesn't prove each target is right, which the target-exists check and the rehearsal's independent grep cover. For each meeting, the written body must reverse to the legacy summary body, the transcript bytes must equal the legacy transcript, and every legacy frontmatter and `_metadata.json` key must be present with an equal value. Every rewritten link's target exists. Any failure raises.
 6. `shutil.rmtree` each legacy folder. Then `find_legacy_dirs` must be empty, and `find_old_references` with the snapshot IDs, over the same scope Task 6 rewrites (transcripts and unknown IDs excluded, as they're allowed to keep old text), must find nothing.
 7. Load `state.json` and, for each `hash_refresh` entry, set `after` if the current value still equals `before`. Write via temp file + fsync + `os.replace`. Every `meetings_ingested` key and every action-item `meeting_dir` must be an existing meeting ID, or the step raises.
-8. Log the report (counts, clone paths), `release` the lock, exit 0.
+8. Log the report (counts, clone paths, kept flush context files found in the state dir) and the `restore_commands(..., completed)` for a later rollback, `release` the lock, exit 0.
 
 Failure rules (any exception, including `KeyboardInterrupt`):
 
@@ -611,15 +639,26 @@ def test_failure_during_clone_releases_lock_and_cleans_up(self):
     # no *.pre-meetings-* dirs left, vault and state unchanged, no restore commands printed
 
 def test_process_check_parses_ps(self):
-    ps = "  1 /Applications/Obsidian.app/Contents/MacOS/Obsidian Obsidian\n" \
-         f" {os.getppid()} claude claude --resume\n 7 /usr/bin/python3 python3 compile.py\n" \
-         f" {os.getpid()} python3 python3 migrate-meetings-layout.py\n"
-    reasons = mm.default_process_check(ps)
-    self.assertEqual(len(reasons), 3)   # Obsidian, the parent claude, compile.py; not itself
+    comm = ("  1 /Applications/Obsidian.app/Contents/MacOS/Obsidian\n"
+            "  2 /Applications/Obsidian.app/Contents/Frameworks/Obsidian Helper (Renderer).app/Contents/MacOS/Obsidian Helper (Renderer)\n"
+            f" {os.getppid()} claude\n 7 /usr/bin/python3\n 8 node\n 9 /Users/x/.codex/bin/codex\n"
+            f" {os.getpid()} python3\n")
+    args = ("  1 Obsidian\n  2 Obsidian Helper (Renderer) --type=renderer\n"
+            f" {os.getppid()} claude --resume\n 7 python3 compile.py\n 8 /usr/local/bin/claude\n 9 codex app-server\n"
+            f" {os.getpid()} python3 migrate-meetings-layout.py\n")
+    reasons = mm.default_process_check((comm, args))
+    self.assertEqual(len(reasons), 6)   # both Obsidian, parent claude, compile.py, npm claude, codex; not itself
 
 def test_verify_catches_a_bad_rewrite(self):
     # patch rewrite_links to also change an unrelated word -> fail_at none, apply exits 1 at
     # "verify", legacy folders still present
+
+def test_clones_have_sync_off(self):
+    # after a successful apply, both clones' .obsidian/core-plugins.json have "sync": false;
+    # the live vault's file is unchanged
+
+def test_success_logs_restore_commands(self):
+    # migration.log in the log dir contains every restore command after exit 0
 
 def test_restore_commands_quote_paths(self):
     cmds = mm.restore_commands(Path("/tmp/a b"), Path("/tmp/s"), "T", {"clone-vault", "clone-state"})
@@ -670,17 +709,22 @@ def test_restore_commands_restore_the_vault(self):
 - New Step 0: run `find /Users/ian.bartholomew/Documents/Work/meetings -maxdepth 1 -type d -name '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-*'`. If it prints anything, **stop** and tell the user to run the meetings migration. Don't ingest anything.
 - Step 4: for each candidate, `meetings.py find-uuid --vault <vault> <uuid>`; non-empty output means skip. Secondary check, only for meetings ingested before UUIDs: skip if `meetings/YYYY/MM/DD/<slug>.md` exists **and** has no `meeting_uuid` in its frontmatter. If it has a different UUID, it's a different meeting and goes ahead (the writer adds the suffix).
 - Slug: as today, then transliterate to ASCII (`unicodedata.normalize("NFKD", s).encode("ascii", "ignore")`), lowercase, collapse runs of anything outside `[a-z0-9]` to `-`, trim `-`, fall back to `meeting` if empty.
-- Steps 5b to 5e become one step. Compute `date_la` and `slug` as above; build the transcript body and summary body exactly as today (minus their frontmatter); build `metadata` as the union of today's `_metadata.json` fields and the summary frontmatter fields (`meeting`, `date`, `template`, `provider`, `source`); pipe `{"date", "slug", "metadata", "summary_body", "transcript"}` to `meetings.py write`. Exit 2 means it was already ingested: report as skipped. Exit 1 is a failure: report the meeting, the topic and the stderr message in the run summary as FAILED, and carry on with the next meeting. The transcript keeps its own frontmatter block (meeting, date, source, duration) as part of the `transcript` string.
+- Steps 5b to 5e become one step. Compute `date_la` and `slug` as above; build the transcript body and summary body exactly as today (minus their frontmatter); build `metadata` as the union of today's `_metadata.json` fields and the summary frontmatter fields (`meeting`, `date`, `template`, `provider`, `source`); write `metadata` (JSON), the summary body and the transcript to three temp files under `$TMPDIR` with the Write tool, then run `meetings.py write --vault <vault> --date <date_la> --slug <slug> --meta-file ... --summary-file ... --transcript-file ...`. Delete the temp files after. Exit 2 means it was already ingested: report as skipped. Exit 4 means a same-day same-slug collision couldn't be resolved: report as FAILED with both UUIDs. Exit 3 means the migration lock is present: stop the whole run and tell the user. Exit 1 is a failure: report the meeting, the topic and the stderr message in the run summary as FAILED, and carry on with the next meeting. The transcript keeps its own frontmatter block (meeting, date, source, duration) as part of the `transcript` string.
 - Step 6: links are `[[meetings/YYYY/MM/DD/<slug>]]`.
 - Quick sanity check and Edge Cases: drop "folder exists" wording, since `meetings.py` handles collisions.
 
 Spec edits (they record decisions made after approval):
 
-- "Before the sitting": add "turn plugin auto-update off for `ian-bartholomew-lyt-assistant` and confirm it in `~/.claude/plugins/known_marketplaces.json` before PR 1 merges; turn it back on after the sitting".
-- "The sitting" step 4: "If the apply fails, open no Claude session (and no Obsidian) until the restore commands have run. A 2.18.2 session would ignore the lock."
+- "Before the sitting": replace "release PR 1" with "PR 1 and the release PR are approved but unmerged; both merge at sitting step 5". Add: turn plugin auto-update off for `ian-bartholomew-lyt-assistant` (Claude) and disable `lyt-assistant@ian-bartholomew-lyt-assistant` in `~/.codex/config.toml`; both come back after the sitting. Add: commit or stash the vault's outstanding changes (882 dirty entries on 2026-11-09), so the migration commit holds only migration changes. Replace "Delete the scratch copies afterwards" with "delete the scratch copies after PR 2's snippets are checked against them".
+- "The sitting" step 1: also quit Codex (the app-server daemon included) and check `launchctl list | grep -i -e lyt -e codex` and `crontab -l` for scheduled jobs.
+- "The sitting", new go/no-go before `--apply`: (a) `git -C ~/dev/lyt-assistant diff --stat <rehearsed SHA>..HEAD -- scripts skills` is empty, (b) the dry-run counts equal fresh `find`/`jq` derivations (the Task 10 Step 3 commands, against the live paths), (c) `dirty_files` is empty or each entry is accepted by Ian, (d) no refusal. Any no: abort. Abort means: Sync back on, auto-update and the Codex plugin stay off until the next attempt, PR 1, the release PR and PR 2 stay unmerged, nothing else to undo.
+- "The sitting" step 4: "If the apply fails, open no Claude session, Codex or Obsidian until the restore commands have run. A 2.18.2 session would ignore the lock."
+- "The sitting" step 8: commit only the paths in `plan.json` (`git add -- <paths>` from the plan, not `git add -A`).
+- Rollback, new "after a successful apply" runbook: the restore commands are in `~/.local/share/lyt-assistant-migration/migration.log`. Anything written after the apply (new meetings, compiles) is lost by the swap; copy those files out of `<vault>.failed-<ts>` by hand. Code rollback: `git revert` the release and PR 1 merge commits on main, push, then `claude plugin update` (the marketplace installs main HEAD, so there's no version pin). Before sitting step 5, copy `~/.claude/plugins/cache/ian-bartholomew-lyt-assistant/lyt-assistant/2.18.2` to `~/.local/share/lyt-assistant-migration/plugin-2.18.2` in case the update prunes it. The downgrade can't be rehearsed without touching the live install; say so.
+- Clones: Sync is switched off inside each clone. Recover recordings or memos with `cp` from the clone; never open a clone in Obsidian. The `.failed-<ts>` trees join the same 30-day cleanup reminder as the clones.
 - Process check: `ps`-based, catches the launching session and the desktop app.
 - Release: separate `chore(release): 3.0.0` PR; rolling back to 2.18.2 also drops #40.
-- Note: Time Machine backs up the two clones as full copies while they exist.
+- Backups: Time Machine has no destination (`tmutil destinationinfo`, 2026-11-09), and the vault repo has no remote. The clones on the same disk are the only backup. Ian accepted this risk on 2026-11-10; record it as accepted, not mitigated.
 
 `2026-11-09-meetings-vault-instructions.md`: the before/after text for every vault `CLAUDE.md`/`AGENTS.md` passage that names `meetings/<date>-<slug>/`, `summary-default.md` or `_metadata.json` (find them with `grep -rn` on `~/Documents/Work/CLAUDE.md ~/Documents/Work/AGENTS.md`, read-only).
 
@@ -700,22 +744,24 @@ Expected: no hits outside `scripts/meetings_migration.py`, `scripts/migrate-meet
 **Files:** none (verification only).
 
 - [ ] **Step 1:** Run the `feature-dev:code-reviewer` agent on the branch diff against `origin/main`. Fix high-confidence findings (each in its own commit) or note why not.
-Shell variables don't survive between Bash tool calls. Pick `TS` once in Step 2, then write every later command with the literal paths (`/tmp/rehearsal-vault-20261109-153000`, not `$TS`), and pass `MEMORY_VAULT_DIR=... LYT_STATE_DIR=...` inline on each command that needs them. Below, `<V>` and `<S>` stand for those literal paths. If any step's check fails: stop, fix the code, re-run Step 1's review on the fix, delete the scratch copies, and start again from Step 2.
+This Claude session has `MEMORY_VAULT_DIR` set to the real vault, so every command below (migration included) gets `MEMORY_VAULT_DIR=<V> LYT_STATE_DIR=<S>` inline, and `--log-dir /tmp/rehearsal-log-<TS>`. Shell variables don't survive between Bash tool calls. Pick `TS` once in Step 2, then write every later command with the literal paths (`/tmp/rehearsal-vault-20261109-153000`, not `$TS`), and pass `MEMORY_VAULT_DIR=... LYT_STATE_DIR=...` inline on each command that needs them. Below, `<V>` and `<S>` stand for those literal paths. If any step's check fails: stop, fix the code, re-run Step 1's review on the fix, delete the scratch copies, and start again from Step 2.
 
-- [ ] **Step 2: Scratch clones.** Run `date +%Y%m%d-%H%M%S` and use the output as `TS`. Then `cp -c -pR ~/Documents/Work /tmp/rehearsal-vault-<TS>` and `cp -c -pR ~/.local/share/lyt-assistant /tmp/rehearsal-state-<TS>`. Confirm `df /tmp ~/Documents` shows one volume. If not, stop and ask Ian (the copies would be full copies, not clones).
+- [ ] **Step 2: Scratch clones.** Run `date +%Y%m%d-%H%M%S` and use the output as `TS`. Then `cp -c -pR ~/Documents/Work /tmp/rehearsal-vault-<TS>` and `cp -c -pR ~/.local/share/lyt-assistant /tmp/rehearsal-state-<TS>`. Confirm `df /tmp ~/Documents` shows one volume. If not, stop and ask Ian (the copies would be full copies, not clones). Then set `"sync": false` in `/tmp/rehearsal-vault-<TS>/.obsidian/core-plugins.json`, and never open the scratch vault in Obsidian. Record `git rev-parse HEAD` as the rehearsed SHA.
 - [ ] **Step 3: Old-code baseline on the scratch copies.** `OLD=~/.claude/plugins/cache/ian-bartholomew-lyt-assistant/lyt-assistant/2.18.2` (also written literally). Save each output to `/tmp/rehearsal-baseline-<TS>/`:
-  - `MEMORY_VAULT_DIR=<V> LYT_STATE_DIR=<S> uv run --directory <OLD> python <OLD>/scripts/compile-meetings.py --dry-run`
-  - `MEMORY_VAULT_DIR=<V> LYT_STATE_DIR=<S> uv run --directory <OLD> python <OLD>/scripts/compile.py --dry-run`
+  - `MEMORY_VAULT_DIR=<V> LYT_STATE_DIR=<S> UV_PROJECT_ENVIRONMENT=/tmp/rehearsal-venv-<TS> uv run --directory <OLD> python <OLD>/scripts/compile-meetings.py --dry-run` (the venv override keeps `uv` from writing into the plugin cache; confirm `git -C <OLD> status` or a before/after `find <OLD> -newer` shows nothing new)
+  - the same prefix for `<OLD>/scripts/compile.py --dry-run`
   - `python3 <OLD>/skills/meeting-action-items/meeting_action_items.py --vault <V> list --since 2000-01-01`
   - `jq -S .items <V>/.lyt-assistant/_action-item-state.json`
-  - Expected counts, derived now rather than hardcoded: `find <V>/meetings -mindepth 1 -maxdepth 1 -type d | wc -l` (meetings), `find <V>/meetings -mindepth 1 -maxdepth 1 -type d '!' -exec sh -c 'ls "$1"/summary-*.md >/dev/null 2>&1' _ {} ';' -print | wc -l` (stubs), `jq '.meetings_ingested | length' <S>/state.json` (frozen hash total).
+  - Expected counts, derived now rather than hardcoded: `find <V>/meetings -mindepth 1 -maxdepth 1 -type d | wc -l` (meetings), `find <V>/meetings -mindepth 1 -maxdepth 1 -type d '!' -exec sh -c 'ls "$1"/summary-*.md >/dev/null 2>&1' _ {} ';' -print | wc -l` (stubs), `jq '.meetings_ingested | length' <S>/state.json` (frozen hash total), and summaries/transcripts dropped from `find <V>/meetings -mindepth 2 -maxdepth 2 -name 'summary-*.md' ! -name summary-default.md` (each one in a folder that also has `summary-default.md` is a drop) and the same idea for second transcripts. Today those are 2 and 2.
+  - Independent link baseline: `grep -rnE 'meetings/[0-9]{4}-[0-9]{2}-[0-9]{2}-|\[\[[0-9]{4}-[0-9]{2}-[0-9]{2}-' <V> --include=*.md --include=workspace.json > /tmp/rehearsal-baseline-<TS>/old-links.txt`.
+  - UUIDs from the last 5 days of Zoom meetings (from the Zoom MCP, as meeting-ingest gets them), saved to `/tmp/rehearsal-baseline-<TS>/recent-uuids.txt`.
   - First confirm `uv run --directory <OLD>` works in the cache dir and that the old `meeting_action_items.py --help` takes the same flags. If either doesn't, stop and ask Ian.
-- [ ] **Step 4: Dry run.** `python3 scripts/migrate-meetings-layout.py --vault <V> --state-dir <S>`. Expected: meetings and stubs equal the Step 3 counts, `frozen_hash_check` matched == total == the Step 3 total, 2 summaries dropped, 2 transcripts dropped, 0 action-item moves. Hash refreshes include `ingested/2026-05-11.md`, `ingested/2026-06-08.md` and `daily_notes_ingested/2026-07-09-Thursday.md`. Any difference: stop and report it to Ian.
-- [ ] **Step 5: Prove the process check works.** `python3 scripts/migrate-meetings-layout.py --vault <V> --state-dir <S> --check-preconditions` from this Claude session. Expected: exit 1, listing this session's parent `claude` PID (compare with `ps -o ppid= -p $$`) and `Obsidian`. Confirm no lock, no new log line and no change under `<V>`.
+- [ ] **Step 4: Dry run.** `python3 scripts/migrate-meetings-layout.py --vault <V> --state-dir <S>`. Expected: meetings and stubs equal the Step 3 counts, `frozen_hash_check` matched == total == the Step 3 total, summaries and transcripts dropped equal the Step 3 derivations, 0 action-item moves. Hash refreshes include `ingested/2026-05-11.md`, `ingested/2026-06-08.md` and `daily_notes_ingested/2026-07-09-Thursday.md`. Any difference: stop and report it to Ian.
+- [ ] **Step 5: Prove the process check works.** `python3 scripts/migrate-meetings-layout.py --vault <V> --state-dir <S> --check-preconditions` from this Claude session. Expected: exit 1, listing this session's parent `claude` PID (compare with `ps -o ppid= -p $$`), the `codex` app-server, and `Obsidian` if it's running. Confirm no lock, no new log line and no change under `<V>`.
 - [ ] **Step 6: Apply.** `python3 scripts/migrate-meetings-layout.py --vault <V> --state-dir <S> --apply --rehearsal`. Expected exit 0. Note the wall time.
-- [ ] **Step 7: New-code checks.** Run the Step 3 commands from the checkout (`MEMORY_VAULT_DIR=<V> LYT_STATE_DIR=<S> uv run python scripts/compile-meetings.py --dry-run`, etc.). Diff against the baseline: the to-compile sets match, the action-item items are identical apart from planned moves, the pending keys match, and the meeting count matches (via `list_meetings`). Spot-check five rewritten links with `test -f`.
+- [ ] **Step 7: New-code checks.** Run the Step 3 commands from the checkout (`MEMORY_VAULT_DIR=<V> LYT_STATE_DIR=<S> uv run python scripts/compile-meetings.py --dry-run`, etc.). Diff against the baseline: the to-compile sets match, the action-item items are identical apart from planned moves, the pending keys match, and the meeting count matches (via `list_meetings`). Spot-check five rewritten links with `test -f`. Re-run the Step 3 link grep on `<V>`: every remaining hit must appear in `plan.json` `ignored` (transcripts, unknown IDs), and every Step 3 hit not remaining must appear in `rewrites`. Then run `python3 scripts/meetings.py find-uuid --vault <V> <uuid>` for each line of `recent-uuids.txt` that meeting-ingest has already ingested: each prints a path.
 - [ ] **Step 8: Independent YAML check.** `uv run --with pyyaml python - <V>` with a short script that loads every `<V>/meetings/*/*/*/*.md` (not `*.transcript.md`) frontmatter with `yaml.safe_load` and compares each value with the same key in the clone's legacy `_metadata.json` and summary frontmatter (`<V>.pre-meetings-*`). Expected: 0 parse errors, 0 mismatches. Dates may come back as `datetime.date`; compare them as ISO strings.
-- [ ] **Step 9: Plugin commands.** Confirm the exact `claude plugin` update and 2.18.2 downgrade commands (`claude plugin --help`) and the auto-update switch. Write them into the spec's Rollback and Rollout sections and commit `docs(meetings): record plugin commands from rehearsal`.
+- [ ] **Step 9: Plugin commands.** Confirm the exact `claude plugin update` command and the auto-update switch (`claude plugin --help`), and how Codex disables a plugin in `~/.codex/config.toml`. Write them into the spec's Rollback and Rollout sections and commit `docs(meetings): record plugin commands from rehearsal`.
 - [ ] **Step 10: Keep the scratch copies.** Don't delete them yet: Task 11 Step 3 runs against them. Report Steps 4 to 8 results to Ian, quoting the counts and diff output.
 
 ---
@@ -733,36 +779,37 @@ Shell variables don't survive between Bash tool calls. Pick `TS` once in Step 2,
 - Shared legacy check, pasted into each of the three skills right before its first meeting read:
 
 ```bash
-if find ~/Documents/Work/meetings -maxdepth 1 -type d -name '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-*' | grep -q .; then
+VAULT="${VAULT:-$HOME/Documents/Work}"
+if find "$VAULT/meetings" -maxdepth 1 -type d -name '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-*' | grep -q .; then
   echo "Legacy meetings layout found. Run the meetings migration first."; exit 1
 fi
 ```
 
-- `daily-standup`: `find "meetings/${LOOKBACK_DATE//-//}" -maxdepth 1 -type f -name '*.md' ! -name '*.transcript.md' 2>/dev/null | sort` (no `ls | grep` pipe, so an empty day doesn't fail under `pipefail`); the title comes from the filename stem.
-- `meeting-section-extract`: resolve each date in range to `meetings/YYYY/MM/DD/`; the summary files are `*.md` minus `*.transcript.md`; the topic filter matches the filename stem; example output headers become `=== meetings/2026/05/28/platform-standup.md ===`.
+- `daily-standup`: `day="$VAULT/meetings/${LOOKBACK_DATE//-//}"; [ -d "$day" ] && find "$day" -maxdepth 1 -type f -name '*.md' ! -name '*.transcript.md' | sort` (absolute path, so it works from any working directory; the `-d` guard means a day with no meetings prints nothing and doesn't trip `pipefail`); the title comes from the filename stem.
+- `meeting-section-extract`: resolve each date in range to `$VAULT/meetings/YYYY/MM/DD/` with the same `-d` guard; the summary files are `*.md` minus `*.transcript.md`; the topic filter matches the filename stem; example output headers become `=== meetings/2026/05/28/platform-standup.md ===`.
 - `end-of-day`: the diagram says `meetings/YYYY/MM/DD/`. The prompt says "pulls ... into `~/Documents/Work/meetings/YYYY/MM/DD/<slug>.md`" and "list of new summary paths".
 
 - [ ] **Step 1:** `git -C ~/.dotfiles fetch origin`, then create the worktree from `origin/main`.
 - [ ] **Step 2: Make the edits.**
 - [ ] **Step 3: Verify**
 
-Run: `grep -nE 'meetings/\$|meetings/<date|summary-default|summary-\*|date-slug' daily-standup/SKILL.md meeting-section-extract/SKILL.md end-of-day/SKILL.md`
+Run: `grep -nE 'meetings/\$LOOKBACK_DATE-|meetings/<date|summary-default|summary-\*|date-slug' daily-standup/SKILL.md meeting-section-extract/SKILL.md end-of-day/SKILL.md`
 Expected: no hits.
 
-Then run the `daily-standup` and `meeting-section-extract` bash snippets by hand from `/tmp/rehearsal-vault-<TS>` (the literal Task 10 path). They list summaries for a known date and print nothing (exit 0) for an empty date. The legacy check fires when pointed at `~/Documents/Work` (still legacy).
+Then run the `daily-standup` and `meeting-section-extract` bash snippets by hand with `VAULT=/tmp/rehearsal-vault-<TS>` (the literal Task 10 path), from a different working directory such as `~`. They list summaries for a known date and print nothing (exit 0) for an empty date. The legacy check fires with `VAULT` unset (the live vault is still legacy).
 
 - [ ] **Step 4: Commit** `feat(skills): read meetings from the year/month/day layout`. Push, open the PR, run `pr-gate`, and leave it unmerged (it merges during the sitting).
-- [ ] **Step 5: Clean up the scratch copies.** `rm -rf /tmp/rehearsal-vault-<TS> /tmp/rehearsal-state-<TS> /tmp/rehearsal-vault-<TS>.pre-meetings-* /tmp/rehearsal-state-<TS>.pre-meetings-* /tmp/rehearsal-baseline-<TS>` (literal paths; check each with `ls -d` first).
+- [ ] **Step 5: Clean up the scratch copies.** `rm -rf /tmp/rehearsal-vault-<TS> /tmp/rehearsal-state-<TS> /tmp/rehearsal-vault-<TS>.pre-meetings-* /tmp/rehearsal-state-<TS>.pre-meetings-* /tmp/rehearsal-baseline-<TS> /tmp/rehearsal-log-<TS> /tmp/rehearsal-venv-<TS>` (literal paths; check each with `ls -d` first).
 
 ---
 
 ## After the tasks
 
-1. **Gate: auto-update off.** Ian turns plugin auto-update off for `ian-bartholomew-lyt-assistant` (via `/plugin` marketplace settings). Verify with `jq '."ian-bartholomew-lyt-assistant".autoUpdate' ~/.claude/plugins/known_marketplaces.json` and quote the output: it must be `false`. Nothing merges until it is.
-2. **PR 1** goes up after Task 10 and Task 11 Step 3 pass. The description carries an evidence block: the quoted output of both test commands, the Task 10 Step 4 counts, the Step 7 diffs, the Step 8 YAML check result and the apply wall time. There's no CI in this repo, so `pr-gate` only confirms there are no checks; the evidence block is the gate. Merge.
-3. **Release PR** `chore(release): 3.0.0`, matching `ee95273`: `.claude-plugin/plugin.json` `"version": "3.0.0"` and `CHANGELOG.md` `## 3.0.0 (<release date>)` (breaking layout change, run `scripts/migrate-meetings-layout.py` once before updating, pointing at the spec; migration lock; Codex transcript extraction #40). The marketplace source is `./`, so merging to main is the release. Don't update the plugin.
-4. Everything from there follows the spec's "Before the sitting" and "The sitting" steps 1 to 11, which Ian runs. After a failed apply, no Claude session or Obsidian opens until the restore commands have run.
+1. **Gate: auto-updates off.** Ian turns plugin auto-update off for `ian-bartholomew-lyt-assistant` (via `/plugin` marketplace settings) and disables `lyt-assistant@ian-bartholomew-lyt-assistant` in `~/.codex/config.toml`. Verify with `jq '."ian-bartholomew-lyt-assistant".autoUpdate' ~/.claude/plugins/known_marketplaces.json` (must print `false`) and `grep -A1 'lyt-assistant@ian-bartholomew-lyt-assistant"]' ~/.codex/config.toml` (must show `enabled = false`), quoting both outputs. Nothing merges until both hold.
+2. **PR 1** goes up after Task 10 and Task 11 Step 3 pass. The description carries an evidence block: the quoted output of both test commands, the rehearsed SHA, the Task 10 Step 4 counts, the Step 7 diffs and link reconciliation, the Step 8 YAML check result and the apply wall time. There's no CI in this repo, so `pr-gate` only confirms there are no checks; the evidence block plus Ian's review is the gate. Ian approves it; it stays **unmerged** until sitting step 5.
+3. **Release PR** `chore(release): 3.0.0`, matching `ee95273`: `.claude-plugin/plugin.json` `"version": "3.0.0"` and `CHANGELOG.md` `## 3.0.0 (<release date>)` (breaking layout change, run `scripts/migrate-meetings-layout.py` once before updating, pointing at the spec; migration lock; Codex transcript extraction #40). Also unmerged until sitting step 5. The marketplace installs main HEAD from GitHub, so keeping both unmerged is what keeps 3.0.0 off every install while the vault is legacy.
+4. Everything from there follows the spec's "Before the sitting" and "The sitting" steps, which Ian runs, with the go/no-go check before `--apply`. The apply runs from this worktree at the rehearsed SHA. At step 5: copy the 2.18.2 cache aside, merge PR 1 then the release PR, then update the plugin. After a failed apply, no Claude session, Codex or Obsidian opens until the restore commands have run.
 5. The new ingest path first runs for real at sitting step 9. If it writes a duplicate, delete the new files; nothing else has changed.
-6. After the sitting: turn auto-update back on and verify the same `jq` reads `true`.
+6. After the sitting: turn auto-update back on and re-enable the Codex plugin, verifying both with the same commands.
 
 Nothing in this plan touches `~/Documents/Work` or `~/.local/share/lyt-assistant` directly.
