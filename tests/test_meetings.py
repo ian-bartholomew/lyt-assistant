@@ -279,14 +279,24 @@ class WriteMeetingTest(unittest.TestCase):
                 m.write_meeting(root, "2026-11-09", "standup", {"meeting_uuid": "A"}, "a\n", "t\n")
         self.assertEqual(list((root / "2026/11/09").iterdir()), [])
 
-    def test_write_meeting_overwrites_orphan_transcript(self):
+    def test_write_meeting_keeps_orphan_transcript(self):
         root = self.root
         day = root / "2026/11/09"
         day.mkdir(parents=True)
         (day / "standup.transcript.md").write_text("old\n")
-        p = m.write_meeting(root, "2026-11-09", "standup", {"meeting_uuid": "A"}, "a\n", "new\n")
-        self.assertEqual(p, day / "standup.md")
-        self.assertEqual((day / "standup.transcript.md").read_text(), "new\n")
+        p = m.write_meeting(root, "2026-11-09", "standup", {"meeting_uuid": "ABCD-1234"}, "a\n", "new\n")
+        self.assertEqual(p, day / "standup-abcd1234.md")
+        self.assertEqual((day / "standup.transcript.md").read_text(), "old\n")
+        self.assertEqual((day / "standup-abcd1234.transcript.md").read_text(), "new\n")
+
+    def test_write_meeting_orphan_transcript_without_uuid_raises(self):
+        day = self.root / "2026/11/09"
+        day.mkdir(parents=True)
+        (day / "standup.transcript.md").write_text("old\n")
+        with self.assertRaises(m.CollisionExhaustedError):
+            m.write_meeting(self.root, "2026-11-09", "standup", {}, "a\n", "new\n")
+        self.assertEqual((day / "standup.transcript.md").read_text(), "old\n")
+        self.assertFalse((day / "standup.md").exists())
 
     def test_write_meeting_refuses_legacy_layout(self):
         legacy = self.root / "2026-11-08-old-meeting"

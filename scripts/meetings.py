@@ -279,6 +279,10 @@ def _write_temp(directory: Path, text: str) -> Path:
     return Path(name)
 
 
+def _occupied(summary: Path) -> bool:
+    return summary.exists() or transcript_path_for(summary).exists()
+
+
 def _choose_summary_path(meetings_dir: Path, date: str, slug: str, fields: dict) -> Path:
     uuid = _uuid_key(fields.get("meeting_uuid"))
     base = summary_path_for(meetings_dir, date, slug)
@@ -289,12 +293,12 @@ def _choose_summary_path(meetings_dir: Path, date: str, slug: str, fields: dict)
     for candidate in (base, suffixed):
         if candidate is not None and candidate.exists() and uuid and _summary_uuid(candidate) == uuid:
             raise MeetingExistsError(f"meeting {uuid} already ingested at {candidate}")
-    if not base.exists():
+    if not _occupied(base):
         return base
     if suffixed is None:
-        raise CollisionExhaustedError(f"{base} exists and meeting_uuid gives no usable suffix")
-    if suffixed.exists():
-        raise CollisionExhaustedError(f"{base} and {suffixed} both exist for other meetings")
+        raise CollisionExhaustedError(f"{base} or its transcript exists and meeting_uuid gives no usable suffix")
+    if _occupied(suffixed):
+        raise CollisionExhaustedError(f"{base} and {suffixed} are both taken by other meetings (summary or transcript)")
     return suffixed
 
 
