@@ -18,7 +18,9 @@ _KEY_LINE_RE = re.compile(r"^([A-Za-z0-9_-]+):(?: (.*))?$")
 _NESTED_MAP_RE = re.compile(r"^\s+([A-Za-z0-9_-]+): (.*)$")
 _NESTED_ITEM_RE = re.compile(r"^\s*- (.*)$")
 _FRONTMATTER_RE = re.compile(r"\A---\n(?:(.*?)\n)??---[ \t]*(?:\n|\Z)", re.DOTALL)
-_PLAIN_BAD_START = ">|&*!{['\""
+_LEGACY_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-[a-z0-9-]+$")
+_PLAIN_BAD_START = ">|&*!{['\"%@`"
+_PLAIN_BAD_PREFIXES = ("- ", "? ")
 
 
 class LegacyLayoutError(RuntimeError):
@@ -76,7 +78,7 @@ def meeting_from_path(meetings_dir: Path, summary: Path) -> Optional[Meeting]:
 def find_legacy_dirs(meetings_dir: Path) -> list[Path]:
     if not meetings_dir.is_dir():
         return []
-    return sorted(p for p in meetings_dir.iterdir() if p.is_dir() and ID_RE.match(p.name))
+    return sorted(p for p in meetings_dir.iterdir() if p.is_dir() and _LEGACY_DIR_RE.match(p.name))
 
 
 def list_meetings(meetings_dir: Path, since: Optional[str] = None) -> list[Meeting]:
@@ -180,6 +182,7 @@ def _is_simple_scalar(value: str) -> bool:
     return (
         bool(value)
         and value[0] not in _PLAIN_BAD_START
+        and not value.startswith(_PLAIN_BAD_PREFIXES)
         and ": " not in value
         and " #" not in value
         and not value.endswith(":")
@@ -205,12 +208,16 @@ def is_simple_frontmatter(block: str) -> bool:
             if nested or not _is_simple_scalar(value):
                 return False
         elif nested:
-            items = [_NESTED_ITEM_RE.match(line) for line in nested]
-            pairs = [_NESTED_MAP_RE.match(line) for line in nested]
+            indent = len(nested[0]) - len(nested[0].lstrip(" "))
+            if indent == 0:
+                return False
+            pad = " " * indent
+            items = [re.match(rf"^{pad}- (\S.*)$", line) for line in nested]
+            pairs = [re.match(rf"^{pad}[A-Za-z0-9_-]+: (\S.*)$", line) for line in nested]
             if all(items):
                 values = [m.group(1) for m in items]
             elif all(pairs):
-                values = [m.group(2) for m in pairs]
+                values = [m.group(1) for m in pairs]
             else:
                 return False
             if not all(_is_simple_scalar(v) for v in values):

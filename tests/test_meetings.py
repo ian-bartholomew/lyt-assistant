@@ -60,6 +60,11 @@ class MeetingsLayoutTest(unittest.TestCase):
             [x.date for x in m.list_meetings(self.root, since="2026-11-09")], ["2026-11-09"]
         )
 
+    def test_find_legacy_dirs_uses_loose_pattern(self):
+        (self.root / "2026-11-09--x").mkdir()
+        (self.root / "2026").mkdir()
+        self.assertEqual(m.find_legacy_dirs(self.root), [self.root / "2026-11-09--x"])
+
     def test_list_meetings_raises_on_legacy_folder(self):
         (self.root / "2026-11-09-platform-standup").mkdir()
         with self.assertRaises(m.LegacyLayoutError) as cm:
@@ -113,7 +118,10 @@ class MeetingsLayoutTest(unittest.TestCase):
             'speaker_map: {"SPEAKER_00": "Ian"}',
             "duration: 45m 2s",
         ]
-        bad = ["notes: >\n  folded", "title: A: B", "x: y # c", "x: *alias", "x: 'q'"]
+        bad = ["notes: >\n  folded", "title: A: B", "x: y # c", "x: *alias", "x: 'q'",
+               "a:\n  b: c\n    d: e", "a:\n  b: c\n d: e", "a:\n  y:", "a:\n  b:\n    c: d",
+               "a:\n  - x\n  k: v", "a:\nx",
+               "x: %a", "x: @a", "x: `a", "x: - a", "x: ? a"]
         for b in ok:
             self.assertTrue(m.is_simple_frontmatter(b), b)
         for b in bad:
