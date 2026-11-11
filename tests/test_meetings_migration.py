@@ -625,6 +625,32 @@ class RefusalTest(unittest.TestCase):
             with self.subTest(mutate.__name__):
                 self.refuse(mutate, *needles)
 
+    def add_action_item(self, vault, meeting_id, line):
+        key = mm._ai.key_for(meeting_id, mm._ai.normalize(line))
+        self.edit_json(
+            vault / ".lyt-assistant" / "_action-item-state.json",
+            lambda d: d["items"].update({key: {"meeting_dir": meeting_id, "text": line, "status": "dismissed"}}),
+        )
+        return key
+
+    def test_action_item_move_onto_an_existing_key_refuses(self):
+        line = "- [ ] Ian: review [[meetings/2026/04/14/standup]] before Friday"
+
+        def existing(v, s):
+            self.edit_summary(v, TWO, "summary-default.md", "## Action Items\n", f"## Action Items\n\n{line}\n")
+            self.add_action_item(v, TWO, line)
+
+        self.refuse(existing, "action item", "already exists")
+
+    def test_two_action_item_moves_onto_one_key_refuse(self):
+        line = f"- [ ] Ian: review [[meetings/{STANDUP}]] before Friday"
+
+        def both(v, s):
+            self.edit_summary(v, TWO, "summary-default.md", "## Action Items\n", f"## Action Items\n\n{line}\n")
+            self.add_action_item(v, TWO, line)
+
+        self.refuse(both, "action item", "same new key")
+
     def test_git_failure_other_than_not_a_repo_refuses(self):
         failed = mock.Mock(returncode=128, stdout="", stderr="fatal: detected dubious ownership in repository")
         with mock.patch.object(mm.subprocess, "run", return_value=failed):

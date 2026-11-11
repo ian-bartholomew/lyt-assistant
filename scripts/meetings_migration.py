@@ -552,6 +552,18 @@ def _action_item_moves(meeting_id: str, old_body: str, new_body: str, items: dic
     return moves
 
 
+def _check_action_item_moves(moves: list, items: dict) -> None:
+    sources = {}
+    for move in moves:
+        old, new = move["old_key"], move["new_key"]
+        if new in items:
+            raise Refusal(f"{ACTION_STATE_REL}: action item {old!r} would move to {new!r}, which already exists")
+        if sources.setdefault(new, old) != old:
+            raise Refusal(
+                f"{ACTION_STATE_REL}: action items {sources[new]!r} and {old!r} would move to the same new key {new!r}"
+            )
+
+
 def _raw_state_key(rel: str) -> Optional[str]:
     if rel.startswith("raw/daily_notes/"):
         return "daily_notes_ingested"
@@ -672,6 +684,8 @@ def build_plan(vault: Path, state_dir: Path) -> tuple:
             out[meeting.target.transcript + ".md"] = data
             refs = _ignored_refs(data.decode("utf-8", "replace"), ids, True)
             ignored += [_ignored_entry(meeting.transcript_source, *ref) for ref in refs]
+
+    _check_action_item_moves(moves, action_items)
 
     rewritten = {}
     for rel in _scope_files(vault, {m.rel_dir for m in legacy}):
