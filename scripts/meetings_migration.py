@@ -1,10 +1,12 @@
-"""Meetings layout migration: pre-scan, refusals and the deterministic plan.
+"""Meetings layout migration: pre-scan, refusals, the deterministic plan and --apply.
 
-Builds the plan and the final bytes of every file in memory. Reads the vault and
-state only; writing is done elsewhere. Stdlib only; never import config.py.
+build_plan computes the plan and the final bytes of every file in memory and only
+reads. apply clones the vault and state dir, writes, verifies, then deletes the
+legacy folders. Stdlib only; never import config.py.
 """
 
 import argparse
+import contextlib
 import datetime
 import fnmatch
 import hashlib
@@ -12,17 +14,24 @@ import importlib.util
 import json
 import os
 import re
+import shlex
+import shutil
+import signal
+import stat
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 _SCRIPTS = Path(__file__).resolve().parent
 if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 import meetings  # noqa: E402
+import migration_lock as ml  # noqa: E402
 
 
 def _load_action_items():
@@ -772,6 +781,427 @@ def default_process_check(ps_output: Optional[tuple] = None, run=subprocess.run)
     return reasons
 
 
+# ── Apply ────────────────────────────────────────────────────────────
+
+_CP = ("cp", "-c", "-pR")
+_CLONE_STEPS = ("clone-vault", "clone-state")
+_SIGNALS = (signal.SIGHUP, signal.SIGTERM)
+_FLUSH_CONTEXT = ("flush-context-*.md", "session-flush-*.md")
+CORE_PLUGINS_REL = ".obsidian/core-plugins.json"
+
+
+class VerifyError(RuntimeError):
+    pass
+
+
+def _clone_path(base: Path, ts: str) -> Path:
+    return Path(f"{base}.pre-meetings-{ts}")
+
+
+def _failed_path(base: Path, ts: str) -> Path:
+    return Path(f"{base}.failed-{ts}")
+
+
+def restore_commands(vault: Path, state_dir: Path, ts: str, completed: set) -> list:
+    vault, state_dir = Path(vault), Path(state_dir)
+    commands = []
+    for step, base in zip(_CLONE_STEPS, (vault, state_dir)):
+        if step in completed:
+            commands.append(shlex.join(["mv", str(base), str(_failed_path(base, ts))]))
+            commands.append(shlex.join(["mv", str(_clone_path(base, ts)), str(base)]))
+    if not commands:
+        return []
+    if "clone-vault" in completed and (vault / CORE_PLUGINS_REL).exists():
+        failed = _failed_path(vault, ts) / CORE_PLUGINS_REL
+        commands.append(shlex.join(["cp", str(failed), str(vault / CORE_PLUGINS_REL)]))
+    commands.append(shlex.join(["rm", "-f", str(ml.lock_path(state_dir))]))
+    return commands
+
+
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(str(directory), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        mode = 0o644
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
+    _fsync_dir(path.parent)
+
+
+def _log(log_dir: Path, message: str) -> None:
+    stamp = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    with open(log_dir / "migration.log", "a", encoding="utf-8") as handle:
+        for line in message.split("\n"):
+            handle.write(f"{stamp} {line}\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _safe_print(message: str) -> None:
+    with contextlib.suppress(OSError):
+        print(message, flush=True)
+
+
+def _safe_log(log_dir: Path, message: str) -> None:
+    try:
+        _log(log_dir, message)
+    except OSError as error:
+        _safe_print(f"(could not write {log_dir / 'migration.log'}: {error})")
+
+
+def _interrupt(signum, frame):
+    raise KeyboardInterrupt(f"received {signal.Signals(signum).name}")
+
+
+def _inject(fail_at: Optional[str], step: str) -> None:
+    if fail_at == step:
+        raise RuntimeError(f"injected failure at {step}")
+
+
+def _describe(error: BaseException) -> str:
+    if isinstance(error, Refusal):
+        return str(error)
+    text = str(error)
+    return f"{type(error).__name__}: {text}" if text else type(error).__name__
+
+
+def _check_preconditions(vault: Path, state_dir: Path, log_dir: Path, ts: str, rehearsal: bool, process_check) -> tuple:
+    if not rehearsal:
+        reasons = process_check()
+        if reasons:
+            raise Refusal("close these processes first: " + ", ".join(reasons))
+    meetings_dir = vault / "meetings"
+    if not meetings.find_legacy_dirs(meetings_dir):
+        raise Refusal(f"no legacy meeting folders in {meetings_dir}")
+    years = sorted(p.name for p in meetings_dir.iterdir() if p.is_dir() and _YEAR_RE.fullmatch(p.name))
+    if years:
+        raise Refusal(f"meetings/{years[0]}/: a new-layout year folder already exists")
+    for base in (vault, state_dir):
+        for dest in (_clone_path(base, ts), _failed_path(base, ts)):
+            if os.path.lexists(dest):
+                raise Refusal(f"{dest} already exists")
+    plan, outputs = build_plan(vault, state_dir)
+    saved = log_dir / "plan.json"
+    try:
+        saved_bytes = saved.read_bytes()
+    except FileNotFoundError:
+        raise Refusal(f"{saved} is missing; run the dry run first") from None
+    if plan_json(plan).encode("utf-8") != saved_bytes:
+        raise Refusal(f"the plan no longer matches {saved}; run the dry run again and review it")
+    return plan, outputs
+
+
+def _clone(source: Path, dest: Path) -> None:
+    result = subprocess.run([*_CP, str(source), str(dest)], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"cp exited {result.returncode}: {(result.stderr or '').strip()}")
+
+
+def _sync_off(clone: Path) -> None:
+    path = clone / CORE_PLUGINS_REL
+    if not path.is_file():
+        return
+    data = json.loads(path.read_bytes())
+    if isinstance(data, dict):
+        data["sync"] = False
+    elif isinstance(data, list):
+        data = [name for name in data if name != "sync"]
+    else:
+        raise RuntimeError(f"{path}: not a JSON object or list")
+    _atomic_write(path, json.dumps(data, indent=2).encode("utf-8"))
+
+
+def _write_outputs(vault: Path, outputs: dict) -> None:
+    for rel in sorted(outputs):
+        _atomic_write(vault / rel, outputs[rel])
+
+
+def _apply_action_item_moves(vault: Path, moves: list) -> None:
+    if not moves:
+        return
+    path = vault / ACTION_STATE_REL
+    data = json.loads(path.read_bytes())
+    items = data["items"]
+    for move in moves:
+        if move["new_key"] in items:
+            raise RuntimeError(f"{ACTION_STATE_REL}: {move['new_key']} already exists")
+        items[move["new_key"]] = items.pop(move["old_key"])
+    _atomic_write(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+
+
+def _reverse_rewrites(rel: str, text: str, records: list) -> str:
+    lines = text.split("\n")
+    deletions = sorted((r for r in records if "deleted_line" in r), key=lambda r: r["deleted_line"])
+    for record in deletions:
+        lines.insert(record["deleted_line"], record["text"])
+    deleted = {r["deleted_line"] for r in deletions}
+    by_line = {}
+    for record in records:
+        if "line" in record and record["line"] not in deleted:
+            by_line.setdefault(record["line"], []).append(record)
+    for index, line_records in by_line.items():
+        if index >= len(lines):
+            raise VerifyError(f"{rel}: line {index + 1} is missing")
+        line = lines[index]
+        for record in sorted(line_records, key=lambda r: r["col"], reverse=True):
+            col, end = record["col"], record["col"] + len(record["new"])
+            if line[col:end] != record["new"]:
+                raise VerifyError(f"{rel}: line {index + 1} col {col}: expected {record['new']!r}")
+            line = line[:col] + record["old"] + line[end:]
+        lines[index] = line
+    return "\n".join(lines)
+
+
+def _link_target(new: str) -> str:
+    target = new.split("#", 1)[0]
+    return target if target.endswith(".md") else target + ".md"
+
+
+def _verify_meeting(vault: Path, entry: dict, records: list) -> None:
+    rel = entry["new_summary"]
+    written = (vault / rel).read_bytes().decode("utf-8")
+    block, body = meetings.split_frontmatter(written)
+    if block is None:
+        raise VerifyError(f"{rel}: no frontmatter")
+    fields = meetings.parse_frontmatter(written)
+    expected = [legacy_read_metadata(vault / "meetings" / entry["id"])]
+    old_body = ""
+    if entry["summary_source"]:
+        old_text = (vault / entry["summary_source"]).read_bytes().decode("utf-8")
+        old_block, old_body = meetings.split_frontmatter(old_text)
+        if old_block is not None:
+            expected.append(meetings.parse_frontmatter(old_text))
+    for source in expected:
+        for key, value in source.items():
+            if key not in fields or fields[key] != value:
+                raise VerifyError(f"{rel}: frontmatter {key!r} is missing or changed")
+    if _reverse_rewrites(rel, body, records) != old_body:
+        raise VerifyError(f"{rel}: body differs from {entry['summary_source'] or 'the empty stub body'}")
+    if entry["transcript_source"]:
+        if (vault / entry["new_transcript"]).read_bytes() != (vault / entry["transcript_source"]).read_bytes():
+            raise VerifyError(f"{entry['new_transcript']}: differs from {entry['transcript_source']}")
+
+
+def _verify(vault: Path, state_dir: Path, plan: dict, outputs: dict) -> None:
+    rewrites, sources = plan["rewrites"], plan["source_sha256"]
+    ids = {m["id"] for m in plan["meetings"]}
+    summaries = {m["new_summary"] for m in plan["meetings"]}
+    transcripts = {m["new_transcript"] for m in plan["meetings"] if m["new_transcript"]}
+    others = set(rewrites) - summaries
+    if set(outputs) != summaries | transcripts | others:
+        raise VerifyError("the files written don't match the plan")
+    for entry in plan["meetings"]:
+        _verify_meeting(vault, entry, rewrites.get(entry["new_summary"], []))
+    for rel in sorted(others):
+        restored = _reverse_rewrites(rel, (vault / rel).read_bytes().decode("utf-8"), rewrites[rel])
+        if _sha(restored.encode("utf-8")) != sources.get(rel):
+            raise VerifyError(f"{rel}: undoing the planned rewrites doesn't give back the original bytes")
+    for rel, records in sorted(rewrites.items()):
+        for record in records:
+            if "new" in record and not (vault / _link_target(record["new"])).is_file():
+                raise VerifyError(f"{rel}: line {record['line'] + 1}: {record['new']!r} doesn't exist")
+    allowed = {
+        (i["file"], i["text"]) for i in plan["ignored"] if i["reason"] in ("unknown-id", "dropped-file")
+    }
+    for rel in sorted(summaries | others):
+        text = (vault / rel).read_bytes().decode("utf-8")
+        left = [ref for ref in find_old_references(text, ids) if (rel, ref) not in allowed]
+        if left:
+            raise VerifyError(f"{rel}: old meeting references remain: {left}")
+    state, _ = _read_json(state_dir / "state.json", "state.json")
+    for key in sorted(state.get("meetings_ingested") or {}):
+        if key not in ids:
+            raise VerifyError(f"state.json: meetings_ingested key {key!r} is not a migrated meeting")
+    action_state, _ = _read_json(vault / ACTION_STATE_REL, ACTION_STATE_REL)
+    items = action_state.get("items") or {}
+    for key, item in sorted(items.items()):
+        if not isinstance(item, dict) or item.get("meeting_dir") not in ids:
+            raise VerifyError(f"{ACTION_STATE_REL}: item {key!r} doesn't name a migrated meeting")
+    for move in plan["action_item_moves"]:
+        if move["old_key"] in items or move["new_key"] not in items:
+            raise VerifyError(f"{ACTION_STATE_REL}: key move {move['old_key']} was not applied")
+
+
+def _delete_legacy(vault: Path, plan: dict) -> None:
+    meetings_dir = vault / "meetings"
+    for entry in plan["meetings"]:
+        path = meetings_dir / entry["id"]
+        if path.is_symlink() or not path.is_dir():
+            raise RuntimeError(f"{path} is not a legacy meeting folder")
+        shutil.rmtree(path)
+    left = meetings.find_legacy_dirs(meetings_dir)
+    if left:
+        raise RuntimeError(f"legacy folders remain after delete: {left[0]}")
+    found = len(meetings.list_meetings(meetings_dir))
+    if found != plan["counts"]["meetings"]:
+        raise RuntimeError(f"found {found} meetings after delete, planned {plan['counts']['meetings']}")
+
+
+def _refresh_hashes(state_dir: Path, refresh: list) -> int:
+    if not refresh:
+        return 0
+    path = state_dir / "state.json"
+    state = json.loads(path.read_bytes())
+    count = 0
+    for entry in refresh:
+        current = (state.get(entry["state_key"]) or {}).get(entry["entry"])
+        if isinstance(current, dict) and current.get("hash") == entry["before"]:
+            current["hash"] = entry["after"]
+            count += 1
+    _atomic_write(path, json.dumps(state, indent=2).encode("utf-8"))
+    return count
+
+
+def _command_block(commands: list) -> str:
+    return "restore commands:\n" + "\n".join(f"  {command}" for command in commands)
+
+
+def _report(plan: dict, refreshed: int, vault: Path, state_dir: Path, ts: str, commands: list) -> str:
+    kept = sorted(p.name for pattern in _FLUSH_CONTEXT for p in state_dir.glob(pattern))
+    lines = [
+        "MIGRATION COMPLETE",
+        "counts " + json.dumps(plan["counts"], sort_keys=True),
+        f"hashes refreshed {refreshed} of {len(plan['hash_refresh'])}",
+        f"vault clone: {_clone_path(vault, ts)}",
+        f"state clone: {_clone_path(state_dir, ts)}",
+        f"kept flush context files in the state dir ({len(kept)}): " + ", ".join(kept),
+        "To roll back before sync resumes, run these in order:",
+        _command_block(commands),
+    ]
+    return "\n".join(lines)
+
+
+def _run_apply(vault, state_dir, log_dir, rehearsal, process_check, ts, fail_at) -> int:
+    clones = dict(zip(_CLONE_STEPS, ((vault, _clone_path(vault, ts)), (state_dir, _clone_path(state_dir, ts)))))
+    completed, created = set(), []
+    step, locked = "lock", False
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        _log(log_dir, f"apply start vault={vault} state_dir={state_dir} ts={ts} rehearsal={rehearsal}")
+        try:
+            ml.acquire(state_dir)
+        except FileExistsError:
+            raise Refusal(f"migration lock already exists at {ml.lock_path(state_dir)}") from None
+        locked = True
+
+        step = "preconditions"
+        _log(log_dir, f"step={step}")
+        plan, outputs = _check_preconditions(vault, state_dir, log_dir, ts, rehearsal, process_check)
+
+        for name in _CLONE_STEPS:
+            step = name
+            _log(log_dir, f"step={step}")
+            _inject(fail_at, step)
+            source, dest = clones[name]
+            created.append(dest)
+            _clone(source, dest)
+            completed.add(name)
+        commands = restore_commands(vault, state_dir, ts, completed)
+        _log(
+            log_dir,
+            f"vault clone: {clones['clone-vault'][1]}\nstate clone: {clones['clone-state'][1]}\n"
+            + _command_block(commands),
+        )
+
+        step = "sync-off"
+        _log(log_dir, f"step={step}")
+        for _, dest in clones.values():
+            _sync_off(dest)
+
+        step = "write"
+        _log(log_dir, f"step={step}")
+        _inject(fail_at, step)
+        _write_outputs(vault, outputs)
+        _apply_action_item_moves(vault, plan["action_item_moves"])
+
+        step = "verify"
+        _log(log_dir, f"step={step}")
+        _inject(fail_at, step)
+        _verify(vault, state_dir, plan, outputs)
+
+        step = "delete"
+        _log(log_dir, f"step={step}")
+        _inject(fail_at, step)
+        _delete_legacy(vault, plan)
+
+        step = "refresh"
+        _log(log_dir, f"step={step}")
+        _inject(fail_at, step)
+        refreshed = _refresh_hashes(state_dir, plan["hash_refresh"])
+
+        step = "report"
+        report = _report(plan, refreshed, vault, state_dir, ts, commands)
+        _log(log_dir, report)
+        _safe_print(report)
+        ml.release(state_dir)
+        return 0
+    except BaseException as error:
+        for sig in _SIGNALS + (signal.SIGINT,):
+            signal.signal(sig, signal.SIG_IGN)
+        reason = _describe(error)
+        if completed.issuperset(_CLONE_STEPS):
+            message = (
+                f"MIGRATION FAILED at {step}: {reason}\n"
+                f"The migration lock stays at {ml.lock_path(state_dir)}. To roll back, run these in order:\n"
+                + _command_block(restore_commands(vault, state_dir, ts, completed))
+            )
+            _safe_log(log_dir, message)
+            _safe_print(message)
+            return 1
+        notes = []
+        for path in reversed(created):
+            try:
+                if os.path.lexists(path):
+                    shutil.rmtree(path)
+            except OSError as cleanup_error:
+                notes.append(f"could not remove the partial clone {path}: {cleanup_error}")
+        if locked:
+            ml.release(state_dir)
+        message = "\n".join([f"MIGRATION ABORTED at {step}: {reason}; nothing changed"] + notes)
+        _safe_log(log_dir, message)
+        _safe_print(message)
+        return 1
+
+
+def apply(
+    vault: Path,
+    state_dir: Path,
+    *,
+    log_dir: Path,
+    rehearsal: bool = False,
+    process_check: Callable[[], list],
+    ts_fn: Callable[[], str] = lambda: time.strftime("%Y%m%d-%H%M%S"),
+    fail_at: Optional[str] = None,
+) -> int:
+    previous = {sig: signal.getsignal(sig) for sig in _SIGNALS + (signal.SIGINT,)}
+    for sig in _SIGNALS:
+        signal.signal(sig, _interrupt)
+    try:
+        return _run_apply(Path(vault), Path(state_dir), Path(log_dir), rehearsal, process_check, ts_fn(), fail_at)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, signal.SIG_DFL if handler is None else handler)
+
+
 def _valid_dir(label: str, value: str) -> Path:
     if not value:
         raise Refusal(f"{label} is empty")
@@ -860,7 +1290,9 @@ def run_cli(argv: list, *, environ: dict, process_check) -> int:
                 print(reason)
             return 1 if reasons else 0
         if opts.apply:
-            raise Refusal("--apply is not implemented")
+            return apply(
+                vault, state_dir, log_dir=log_dir, rehearsal=opts.rehearsal, process_check=process_check
+            )
 
         plan, _ = build_plan(vault, state_dir)
     except Refusal as refusal:

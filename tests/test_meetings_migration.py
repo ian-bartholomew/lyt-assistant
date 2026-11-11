@@ -3,7 +3,9 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import unittest
@@ -19,6 +21,8 @@ from migration_fixture import (  # noqa: E402
     DAILY,
     KICKOFF,
     KICKOFF_DEFAULT,
+    NO_SUMMARY,
+    RECORDED,
     STANDUP,
     TWO,
     TWO_DEFAULT,
@@ -674,9 +678,17 @@ class CliTest(unittest.TestCase):
         self.assertEqual(self.run_cli(["--check-preconditions"]), 0)
         self.assertFalse(self.log.exists())
 
-    def test_apply_not_implemented(self):
-        self.assertEqual(self.run_cli(["--apply"]), 1)
-        self.assertIn("not implemented", self.out.getvalue())
+    def test_apply_via_cli(self):
+        self.assertEqual(self.run_cli(), 0)
+        self.assertEqual(self.run_cli(["--apply"]), 0, self.out.getvalue())
+        self.assertEqual(meetings.find_legacy_dirs(self.vault / "meetings"), [])
+        self.assertFalse((self.state / "migration.lock").exists())
+
+    def test_apply_via_cli_runs_process_check(self):
+        self.assertEqual(self.run_cli(), 0)
+        self.assertEqual(self.run_cli(["--apply"], process_check=lambda: ["claude (pid 1)"]), 1)
+        self.assertIn("claude (pid 1)", self.out.getvalue())
+        self.assertNotEqual(meetings.find_legacy_dirs(self.vault / "meetings"), [])
 
     def test_refusal_exits_1(self):
         (self.vault / "meetings" / KICKOFF / "extra.bin").write_bytes(b"x")
@@ -760,6 +772,384 @@ class CliTest(unittest.TestCase):
 
     def test_process_check_clean(self):
         self.assertEqual(mm.default_process_check(("  7 /usr/bin/python3\n", "  7 python3 foo.py\n")), [])
+
+
+TS = "20260101-120000"
+CORE_PLUGINS = json.dumps({"file-explorer": True, "sync": True}, indent=2)
+LOCK = "migration.lock"
+
+
+class ApplyTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.fresh()
+
+    def fresh(self, git=False):
+        self.root = Path(self._tmp.name) / f"run{len(list(Path(self._tmp.name).iterdir()))}"
+        self.root.mkdir()
+        self.vault, self.state = build_vault(self.root, git=git)
+        (self.vault / ".obsidian" / "core-plugins.json").write_text(CORE_PLUGINS)
+        self.log = self.root / "logs"
+        self.out = io.StringIO()
+
+    def dry_run(self):
+        argv = ["--vault", str(self.vault), "--state-dir", str(self.state), "--log-dir", str(self.log)]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(mm.run_cli(argv, environ={}, process_check=lambda: []), 0)
+
+    def apply(self, process_check=lambda: [], **kw):
+        with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.out):
+            return mm.apply(
+                self.vault, self.state, log_dir=self.log, process_check=process_check, ts_fn=lambda: TS, **kw
+            )
+
+    def snapshot(self):
+        return hash_tree(self.vault), hash_tree(self.state)
+
+    def clone(self, base):
+        return Path(f"{base}.pre-meetings-{TS}")
+
+    def legacy_present(self):
+        return bool(meetings.find_legacy_dirs(self.vault / "meetings"))
+
+    def restore_commands(self):
+        return mm.restore_commands(self.vault, self.state, TS, {"clone-vault", "clone-state"})
+
+    def assert_aborted(self, before):
+        self.assertFalse((self.state / LOCK).exists())
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual(list(self.root.glob("*.pre-meetings-*")), [])
+        self.assertIn("MIGRATION ABORTED", self.out.getvalue())
+        self.assertIn("nothing changed", self.out.getvalue())
+
+    def assert_failed_kept(self, step):
+        printed = self.out.getvalue()
+        self.assertIn(f"MIGRATION FAILED at {step}", printed)
+        self.assertTrue((self.state / LOCK).exists())
+        for command in self.restore_commands():
+            self.assertIn(command, printed)
+
+    def test_apply_end_to_end(self):
+        self.fresh(git=True)
+        self.dry_run()
+        plan = json.loads((self.log / "plan.json").read_text())
+        ai_before = json.loads((self.vault / mm.ACTION_STATE_REL).read_text())["items"]
+        self.assertEqual(self.apply(), 0, self.out.getvalue())
+        self.assertEqual(meetings.find_legacy_dirs(self.vault / "meetings"), [])
+        self.assertEqual(len(meetings.list_meetings(self.vault / "meetings")), 5)
+        self.assertFalse((self.state / LOCK).exists())
+        self.assertTrue(self.clone(self.vault).is_dir())
+        self.assertTrue(self.clone(self.state).is_dir())
+        self.assertTrue((self.clone(self.vault) / "meetings" / KICKOFF / "summary-default.md").is_file())
+
+        state = json.loads((self.state / "state.json").read_text())
+        for entry in plan["hash_refresh"]:
+            self.assertEqual(state[entry["state_key"]][entry["entry"]]["hash"], entry["after"], entry)
+        self.assertEqual(state["meetings_ingested"][STANDUP]["hash"], "0000000000000000")
+
+        items = json.loads((self.vault / mm.ACTION_STATE_REL).read_text())["items"]
+        move = plan["action_item_moves"][0]
+        self.assertNotIn(move["old_key"], items)
+        self.assertEqual(items[move["new_key"]]["status"], ai_before[move["old_key"]]["status"])
+        self.assertEqual(len(items), len(ai_before))
+
+        summary = (self.vault / "meetings/2026/04/08/two-transcripts.md").read_text()
+        self.assertIn("[[meetings/2026/04/14/standup]] before Friday", summary)
+        self.assertFalse((self.vault / "meetings" / RECORDED).exists())
+        self.assertIn("MIGRATION COMPLETE", self.out.getvalue())
+
+    def test_written_file_mode_is_kept(self):
+        path = self.vault / "wiki" / "concepts" / "a.md"
+        path.chmod(0o640)
+        self.dry_run()
+        self.assertEqual(self.apply(), 0, self.out.getvalue())
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(list(self.vault.rglob("*.tmp")), [])
+
+    def test_apply_refuses_changed_plan_and_changed_source(self):
+        self.dry_run()
+        daily = self.vault / "raw" / "daily" / "2026-05-11.md"
+        daily.write_text(DAILY + "edited\n")
+        before = self.snapshot()
+        self.assertEqual(self.apply(), 1)
+        self.assert_aborted(before)
+        self.assertIn("plan.json", self.out.getvalue())
+
+        self.fresh()
+        self.dry_run()
+        (self.log / "plan.json").unlink()
+        before = self.snapshot()
+        self.assertEqual(self.apply(), 1)
+        self.assert_aborted(before)
+
+    def test_apply_refuses_without_dry_run(self):
+        before = self.snapshot()
+        self.assertEqual(self.apply(), 1)
+        self.assert_aborted(before)
+
+    def test_apply_refuses_on_process_check(self):
+        self.dry_run()
+        before = self.snapshot()
+        self.assertEqual(self.apply(process_check=lambda: ["Obsidian (pid 1)"]), 1)
+        self.assert_aborted(before)
+        self.assertIn("Obsidian (pid 1)", self.out.getvalue())
+
+    def test_rehearsal_skips_process_check(self):
+        self.dry_run()
+        self.assertEqual(self.apply(process_check=lambda: ["Obsidian (pid 1)"], rehearsal=True), 0)
+
+    def test_apply_refuses_existing_lock(self):
+        self.dry_run()
+        (self.state / LOCK).write_text("12345")
+        before = self.snapshot()
+        self.assertEqual(self.apply(), 1)
+        self.assertEqual((self.state / LOCK).read_text(), "12345")
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual(list(self.root.glob("*.pre-meetings-*")), [])
+
+    def test_apply_refuses_existing_clone_destination(self):
+        self.dry_run()
+        for base in (self.vault, self.state):
+            with self.subTest(base=base.name):
+                self.out = io.StringIO()
+                self.clone(base).mkdir()
+                (self.clone(base) / "keep.txt").write_text("mine")
+                before = self.snapshot()
+                self.assertEqual(self.apply(), 1)
+                self.assertFalse((self.state / LOCK).exists())
+                self.assertEqual(before, self.snapshot())
+                self.assertEqual((self.clone(base) / "keep.txt").read_text(), "mine")
+                shutil.rmtree(self.clone(base))
+
+    def test_apply_refuses_when_no_legacy_folders(self):
+        self.dry_run()
+        self.assertEqual(self.apply(), 0, self.out.getvalue())
+        shutil.rmtree(self.clone(self.vault))
+        shutil.rmtree(self.clone(self.state))
+        before = self.snapshot()
+        self.out = io.StringIO()
+        self.assertEqual(self.apply(), 1)
+        self.assert_aborted(before)
+
+    def test_failure_during_clone_releases_lock_and_cleans_up(self):
+        self.dry_run()
+        before = self.snapshot()
+        self.assertEqual(self.apply(fail_at="clone-state"), 1)
+        self.assert_aborted(before)
+        self.assertIn("clone-state", self.out.getvalue())
+        for command in self.restore_commands():
+            self.assertNotIn(command, self.out.getvalue())
+
+    def test_cp_failure_aborts_and_removes_partial_clone(self):
+        self.dry_run()
+        before = self.snapshot()
+        partial = ("sh", "-c", 'mkdir -p "$2" && echo half > "$2/half"; exit 1', "sh")
+        with mock.patch.object(mm, "_CP", partial):
+            self.assertEqual(self.apply(), 1)
+        self.assert_aborted(before)
+        self.assertIn("clone-vault", self.out.getvalue())
+
+    def test_verify_catches_a_bad_rewrite(self):
+        original = mm.rewrite_links
+
+        def sloppy(text, id_map):
+            new, records = original(text, id_map)
+            return new.replace("Nothing blocked.", "Nothing blocked!"), records
+
+        with mock.patch.object(mm, "rewrite_links", sloppy):
+            self.dry_run()
+            self.assertEqual(self.apply(), 1)
+        self.assert_failed_kept("verify")
+        self.assertTrue(self.legacy_present())
+
+    def test_verify_catches_a_missing_link_target(self):
+        self.dry_run()
+        real_write = mm._write_outputs
+
+        def write_then_lose(vault, outputs):
+            real_write(vault, outputs)
+            (vault / "meetings/2026/04/14/standup.md").unlink()
+
+        with mock.patch.object(mm, "_write_outputs", write_then_lose):
+            self.assertEqual(self.apply(), 1)
+        self.assert_failed_kept("verify")
+        self.assertTrue(self.legacy_present())
+
+    def test_verify_catches_a_changed_transcript(self):
+        self.dry_run()
+        real_write = mm._write_outputs
+
+        def write_then_edit(vault, outputs):
+            real_write(vault, outputs)
+            (vault / "meetings/2026/04/06/kickoff.transcript.md").write_text("changed\n")
+
+        with mock.patch.object(mm, "_write_outputs", write_then_edit):
+            self.assertEqual(self.apply(), 1)
+        self.assert_failed_kept("verify")
+
+    def test_clones_have_sync_off(self):
+        self.dry_run()
+        self.assertEqual(self.apply(), 0, self.out.getvalue())
+        clone_plugins = json.loads((self.clone(self.vault) / ".obsidian" / "core-plugins.json").read_text())
+        self.assertIs(clone_plugins["sync"], False)
+        self.assertIs(clone_plugins["file-explorer"], True)
+        self.assertEqual((self.vault / ".obsidian" / "core-plugins.json").read_text(), CORE_PLUGINS)
+
+    def test_state_clone_sync_off_when_present(self):
+        (self.state / ".obsidian").mkdir()
+        (self.state / ".obsidian" / "core-plugins.json").write_text(CORE_PLUGINS)
+        self.dry_run()
+        self.assertEqual(self.apply(), 0, self.out.getvalue())
+        clone_plugins = json.loads((self.clone(self.state) / ".obsidian" / "core-plugins.json").read_text())
+        self.assertIs(clone_plugins["sync"], False)
+
+    def test_success_logs_restore_commands(self):
+        self.dry_run()
+        self.assertEqual(self.apply(), 0, self.out.getvalue())
+        log = (self.log / "migration.log").read_text()
+        for command in self.restore_commands():
+            self.assertIn(command, log)
+        self.assertIn(str(self.clone(self.vault)), log)
+        self.assertIn(str(self.clone(self.state)), log)
+
+    def test_success_reports_kept_flush_context_files(self):
+        (self.state / "session-flush-abc-1.md").write_text("ctx")
+        self.dry_run()
+        self.assertEqual(self.apply(), 0, self.out.getvalue())
+        self.assertIn("session-flush-abc-1.md", (self.log / "migration.log").read_text())
+
+    def test_restore_commands_logged_before_write(self):
+        self.dry_run()
+        self.assertEqual(self.apply(fail_at="write"), 1)
+        log = (self.log / "migration.log").read_text()
+        for command in self.restore_commands():
+            self.assertIn(command, log)
+        self.assertIn("step=write", log)
+        self.assertLess(log.index(self.restore_commands()[0]), log.index("step=write"))
+
+    def test_closed_terminal_still_logs(self):
+        class Closed(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError("terminal closed")
+
+        self.dry_run()
+        with contextlib.redirect_stdout(Closed()):
+            rc = mm.apply(self.vault, self.state, log_dir=self.log, process_check=lambda: [],
+                          ts_fn=lambda: TS, fail_at="write")
+        self.assertEqual(rc, 1)
+        log = (self.log / "migration.log").read_text()
+        self.assertIn("MIGRATION FAILED at write", log)
+        for command in self.restore_commands():
+            self.assertIn(command, log)
+
+        self.fresh()
+        self.dry_run()
+        with contextlib.redirect_stdout(Closed()):
+            rc = mm.apply(self.vault, self.state, log_dir=self.log, process_check=lambda: [], ts_fn=lambda: TS)
+        self.assertEqual(rc, 0)
+        self.assertFalse((self.state / LOCK).exists())
+
+    def test_verify_round_trips_deleted_and_rewritten_lines(self):
+        (self.vault / "wiki" / "concepts" / "b.md").write_text(
+            "---\ncompiled_from:\n"
+            f'  - "meetings/{KICKOFF}/summary-default.md"\n'
+            f'  - "meetings/{KICKOFF}/summary-project_kickoff.md"\n'
+            "---\n"
+            f"Two: [[{KICKOFF}]] and meetings/{STANDUP}/summary-standup.md here.\n"
+            f"Below: [[{STANDUP}#Notes|n]]\n"
+        )
+        self.dry_run()
+        plan = json.loads((self.log / "plan.json").read_text())
+        self.assertTrue(any("deleted_line" in r for r in plan["rewrites"]["wiki/concepts/b.md"]))
+        self.assertEqual(self.apply(), 0, self.out.getvalue())
+
+    def test_restore_commands_quote_paths(self):
+        cmds = mm.restore_commands(Path("/tmp/a b"), Path("/tmp/s"), "T", {"clone-vault", "clone-state"})
+        self.assertIn("'/tmp/a b'", cmds[0])
+        self.assertEqual(cmds[0], "mv '/tmp/a b' '/tmp/a b.failed-T'")
+        self.assertEqual(cmds[-1], "rm -f /tmp/s/migration.lock")
+        self.assertEqual(mm.restore_commands(Path("/v"), Path("/s"), "T", set()), [])
+
+    def test_restore_commands_order(self):
+        cmds = self.restore_commands()
+        v, s = str(self.vault), str(self.state)
+        self.assertEqual(
+            cmds,
+            [
+                shlex.join(["mv", v, f"{v}.failed-{TS}"]),
+                shlex.join(["mv", f"{v}.pre-meetings-{TS}", v]),
+                shlex.join(["mv", s, f"{s}.failed-{TS}"]),
+                shlex.join(["mv", f"{s}.pre-meetings-{TS}", s]),
+                shlex.join(["cp", f"{v}.failed-{TS}/.obsidian/core-plugins.json", f"{v}/.obsidian/core-plugins.json"]),
+                shlex.join(["rm", "-f", f"{s}/migration.lock"]),
+            ],
+        )
+        (self.vault / ".obsidian" / "core-plugins.json").unlink()
+        self.assertFalse(any(c.startswith("cp ") for c in self.restore_commands()))
+
+    def test_restore_commands_skip_missing_clones(self):
+        cmds = mm.restore_commands(self.vault, self.state, TS, {"clone-vault"})
+        self.assertFalse(any(str(self.state) + ".pre-meetings" in c for c in cmds))
+        self.assertTrue(any(str(self.vault) + ".pre-meetings" in c for c in cmds))
+
+    def test_failure_before_delete_keeps_lock_and_legacy(self):
+        for step in ("write", "verify", "delete"):
+            with self.subTest(step=step):
+                self.fresh()
+                self.dry_run()
+                self.assertEqual(self.apply(fail_at=step), 1)
+                self.assert_failed_kept(step)
+                self.assertTrue(self.legacy_present())
+                self.assertIn(f"MIGRATION FAILED at {step}", (self.log / "migration.log").read_text())
+
+    def test_meeting_count_checked_after_delete(self):
+        self.dry_run()
+        with mock.patch.object(mm.meetings, "list_meetings", return_value=[]):
+            self.assertEqual(self.apply(), 1)
+        self.assert_failed_kept("delete")
+        self.assertIn("5", self.out.getvalue())
+
+    def test_failure_after_delete_keeps_lock(self):
+        self.dry_run()
+        state_before = (self.state / "state.json").read_text()
+        self.assertEqual(self.apply(fail_at="refresh"), 1)
+        self.assert_failed_kept("refresh")
+        self.assertFalse(self.legacy_present())
+        self.assertEqual((self.state / "state.json").read_text(), state_before)
+
+    def test_keyboard_interrupt_is_a_failure(self):
+        def interrupt(vault, outputs):
+            raise KeyboardInterrupt
+
+        def terminate(vault, outputs):
+            signal.raise_signal(signal.SIGTERM)
+
+        previous = signal.getsignal(signal.SIGTERM)
+        for name, step in (("interrupt", interrupt), ("sigterm", terminate)):
+            with self.subTest(name):
+                self.fresh()
+                self.dry_run()
+                with mock.patch.object(mm, "_write_outputs", step):
+                    self.assertEqual(self.apply(), 1)
+                self.assert_failed_kept("write")
+                self.assertTrue(self.legacy_present())
+                self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+
+    def test_restore_commands_restore_the_vault(self):
+        self.dry_run()
+        before = self.snapshot()
+        self.assertEqual(self.apply(fail_at="verify"), 1)
+        printed = self.out.getvalue().splitlines()
+        start = printed.index("restore commands:") + 1
+        commands = [line.strip() for line in printed[start:] if line.startswith("  ")]
+        self.assertEqual(commands, self.restore_commands())
+        for command in commands:
+            subprocess.run(shlex.split(command), check=True)
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse((self.state / LOCK).exists())
+        plugins = json.loads((self.vault / ".obsidian" / "core-plugins.json").read_text())
+        self.assertIs(plugins["sync"], True)
 
 
 if __name__ == "__main__":
