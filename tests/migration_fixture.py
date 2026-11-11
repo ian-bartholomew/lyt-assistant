@@ -110,12 +110,16 @@ LOG = """# Log
 - dangling meetings/2026-01-01-gone/summary-default.md
 - glob meetings/2026-04-*/
 - recording meetings/2026-04-15-recorded/recording.flac
+- Source: meetings/2026-04-14-standup/summary-*.md
 """
 
 WORKSPACE = json.dumps(
     {
         "main": {"state": {"file": "meetings/2026-04-06-kickoff/summary-default.md"}},
-        "lastOpenFiles": ["meetings/2026-04-14-standup/summary-standup.md"],
+        "lastOpenFiles": [
+            "meetings/2026-04-14-standup/summary-standup.md",
+            "meetings/2026-04-08-two-transcripts/_metadata.json",
+        ],
     },
     indent=2,
 ) + "\n"

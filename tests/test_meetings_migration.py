@@ -124,7 +124,10 @@ class PlanTest(unittest.TestCase):
         two = self.out["meetings/2026/04/08/two-transcripts.md"].decode()
         self.assertIn("See meetings/2026/04/14/standup.md for context.", two)
         self.assertIn("[[meetings/2026/04/14/standup]] before Friday", two)
-        self.assertNotIn("wiki/_log.md", self.out)
+        self.assertIn('"meetings/2026/04/08/two-transcripts.md"', workspace)
+        log = self.out["wiki/_log.md"].decode()
+        self.assertIn("- Source: meetings/2026/04/14/standup.md\n", log)
+        self.assertIn("- glob meetings/2026-04-*/\n", log)
 
     def test_no_old_references_left(self):
         ids = set(self.plan_ids())
@@ -358,6 +361,50 @@ class RewriteLinksTest(unittest.TestCase):
                 text, records = mm.rewrite_links(old, self.ids)
                 self.assertEqual(text, new)
                 self.assertEqual(undo(text, records), old)
+
+    def test_metadata_and_summary_glob_forms(self):
+        self.check(
+            {
+                f'"meetings/{KICKOFF}/_metadata.json",': '"meetings/2026/04/06/kickoff.md",',
+                f"[[meetings/{KICKOFF}/_metadata.json]]": "[[meetings/2026/04/06/kickoff.md]]",
+                f"see meetings/{KICKOFF}/_metadata.json.": "see meetings/2026/04/06/kickoff.md.",
+                f"- Source: meetings/{KICKOFF}/summary-*.md": "- Source: meetings/2026/04/06/kickoff.md",
+                f"- Source: meetings/{STANDUP}/summary-*.md, x": "- Source: meetings/2026/04/14/standup.md, x",
+            }
+        )
+        ids = set(self.ids)
+        old = f"meetings/{KICKOFF}/_metadata.json and meetings/{KICKOFF}/summary-*.md"
+        self.assertEqual(
+            mm.find_old_references(old, ids), [f"meetings/{KICKOFF}/_metadata.json", f"meetings/{KICKOFF}/summary-*.md"]
+        )
+        self.assertEqual(mm.find_old_references(self.rewrite(old), ids), [])
+
+    def test_emphasis_around_folder_forms(self):
+        new = "meetings/2026/04/06/kickoff.md"
+        self.check(
+            {
+                f"**meetings/{KICKOFF}/**": f"**{new}**",
+                f"*meetings/{KICKOFF}*": f"*{new}*",
+                f"see meetings/{KICKOFF}?": f"see {new}?",
+                f"see meetings/{KICKOFF}/? yes": f"see {new}? yes",
+            }
+        )
+
+    def test_glob_and_brace_forms_are_not_rewritten(self):
+        for text in (
+            f"ls meetings/{KICKOFF}/*",
+            f"ls meetings/{KICKOFF}/*.md",
+            f"ls meetings/{KICKOFF}*",
+            f"meetings/{KICKOFF}/{{summary-default.md,_metadata.json}}",
+            f"meetings/{KICKOFF}/?ummary-default.md",
+            f"meetings/{KICKOFF}/[st]*.md",
+            f"meetings/{KICKOFF}/summary-def*.md",
+            f"meetings/{KICKOFF}/transcript-*.md",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.rewrite(text), text)
+                with self.assertRaises(mm.Refusal):
+                    mm._ignored_refs(text, set(self.ids), False, "x.md")
 
     def test_sentence_ending_period(self):
         self.check(

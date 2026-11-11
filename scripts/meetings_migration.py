@@ -53,11 +53,14 @@ _NAME = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*?"
 # A "." only ends a path when it ends the sentence, so "summary-v1.2.md" keeps its dots.
 _STOP_DOT = r"\.(?=\s|$)"
 _LINK_RE = re.compile(
-    rf"(?<![\w.-])meetings/(?P<pid>{_ID})/(?P<kind>summary|transcript)-(?P<name>{_NAME})(?P<ext>\.md)?"
+    rf"(?<![\w.-])meetings/(?P<pid>{_ID})/"
+    rf"(?:(?P<kind>summary|transcript)-(?P<name>{_NAME})(?P<ext>\.md)?|(?P<alias>_metadata\.json|summary-\*\.md))"
     rf"(?=[#|\])\"'\s`,;:*>!?]|{_STOP_DOT}|$)"
     rf"|(?<![\w.-])meetings/(?P<fid>{_ID})(?:/(?![\w-]|\.(?!\s|$))|(?![\w/-]|\.(?!\s|$)))"
     rf"|\[\[(?P<bid>{_ID})(?P<banchor>#[^|\]]*)?(?=\||\]\])"
 )
+# A glob or brace right after a path means a file pattern, not a link. A "*" is emphasis only when one opens it too.
+_GLOB_NEXT_RE = re.compile(r"[*{\[]|\?(?!\s|$)")
 # Any snapshot ID used as a path; a hit no link rewrite covers is refused.
 _NET_RE = re.compile(rf"(?<![\w.-])meetings/(?P<a>{_ID})(?![A-Za-z0-9_])(?P<slash>/)?|(?<![\w-])(?P<b>{_ID})/")
 _NET_TAIL_RE = re.compile(r"[^\s)\]|\"'`>*,;:!?#]*")
@@ -150,6 +153,15 @@ def _ident(match) -> str:
     return match.group("pid") or match.group("fid") or match.group("bid")
 
 
+def _link_matches(line: str):
+    for match in _LINK_RE.finditer(line):
+        start, end = match.span()
+        if not match.group("bid") and _GLOB_NEXT_RE.match(line, end):
+            if not (line[end] == "*" and line[start - 1 : start] == "*"):
+                continue
+        yield match
+
+
 def _inside_wikilink(line: str, pos: int) -> bool:
     opened = line.rfind("[[", 0, pos)
     return opened != -1 and line.rfind("]]", 0, pos) < opened
@@ -186,7 +198,7 @@ def _replacement(target: Target, kind: str, stem: Optional[str], add_md: bool, a
 
 def _rewrite_line(line: str, id_map: dict) -> tuple:
     parts, edits, pos, length = [], [], 0, 0
-    for match in _LINK_RE.finditer(line):
+    for match in _link_matches(line):
         target = id_map.get(_ident(match))
         if target is None or match.start() < pos:
             continue
@@ -196,9 +208,10 @@ def _rewrite_line(line: str, id_map: dict) -> tuple:
         else:
             start, end = match.start(), match.end()
             inside = _inside_wikilink(line, start)
-            kind = match.group("kind") or "folder"
+            alias = bool(match.group("alias"))
+            kind = match.group("kind") or ("summary" if alias else "folder")
             stem = f"{kind}-{match.group('name')}" if match.group("kind") else None
-            had_md, anchor = bool(match.group("ext")), ""
+            had_md, anchor = bool(match.group("ext")) or alias, ""
             tail = (_WIKI_ANCHOR_RE if inside else _PATH_ANCHOR_RE).match(line, end)
             found = tail.group(0) if tail else ""
             if not inside and found.endswith(".") and re.match(_STOP_DOT, line[tail.end() - 1:]):
@@ -286,7 +299,7 @@ def _net_hits(line: str, ids: set, spans: list) -> list:
 def find_old_references(text: str, ids: set) -> list:
     found = []
     for line in text.split("\n"):
-        links = [(m.start(), m.end(), m.group(0)) for m in _LINK_RE.finditer(line) if _ident(m) in ids]
+        links = [(m.start(), m.end(), m.group(0)) for m in _link_matches(line) if _ident(m) in ids]
         hits = [h[:3] for h in _net_hits(line, ids, [link[:2] for link in links]) if not h[3]]
         found += [ref[2] for ref in sorted(links + hits)]
     return found
@@ -296,7 +309,7 @@ def _ignored_refs(text: str, ids: set, transcript: bool, label: str = "", first_
     found = []
     for index, line in enumerate(text.split("\n")):
         spans, known_spans = [], []
-        for match in _LINK_RE.finditer(line):
+        for match in _link_matches(line):
             spans.append(match.span())
             known = _ident(match) in ids
             if known:
