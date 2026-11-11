@@ -389,10 +389,14 @@ def _first_bad_frontmatter_line(block: str) -> Optional[int]:
 
 
 def _summary_fields(rel: str, text: str, meta: dict) -> tuple:
+    if text.startswith("\ufeff"):
+        raise Refusal(f"{rel}: starts with a byte order mark")
     block, body = meetings.split_frontmatter(text)
     front = {}
     if block is None and text.startswith("---"):
         raise Refusal(f"{rel}: line 1: frontmatter could not be parsed")
+    if block is None and text.lstrip().startswith("---"):
+        raise Refusal(f"{rel}: blank lines before what looks like frontmatter")
     if block is not None:
         bad = _first_bad_frontmatter_line(block)
         if bad is not None:

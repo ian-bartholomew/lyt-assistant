@@ -591,6 +591,18 @@ class RefusalTest(unittest.TestCase):
             path = v / "meetings" / KICKOFF / "_metadata.json"
             path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
 
+        def bom_summary(v, s):
+            path = v / "meetings" / STANDUP / "summary-standup.md"
+            path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+
+        def blank_line_summary(v, s):
+            path = v / "meetings" / STANDUP / "summary-standup.md"
+            path.write_text("\n" + path.read_text())
+
+        def spaced_line_summary(v, s):
+            path = v / "meetings" / STANDUP / "summary-standup.md"
+            path.write_text("  \n\n" + path.read_text())
+
         def stale_state(v, s):
             self.edit_json(s / "state.json", lambda d: d["meetings_ingested"].update({"2026-03-01-gone": {"hash": "x"}}))
 
@@ -618,6 +630,9 @@ class RefusalTest(unittest.TestCase):
             (relative_md_dot, ["wiki/concepts/b.md", "line 1"]),
             (bom_metadata, [f"meetings/{KICKOFF}/_metadata.json"]),
             (frontmatter_link, [f"meetings/{STANDUP}/summary-standup.md", "frontmatter"]),
+            (bom_summary, [f"meetings/{STANDUP}/summary-standup.md", "byte order mark"]),
+            (blank_line_summary, [f"meetings/{STANDUP}/summary-standup.md", "before what looks like frontmatter"]),
+            (spaced_line_summary, [f"meetings/{STANDUP}/summary-standup.md", "before what looks like frontmatter"]),
             (stale_state, ["2026-03-01-gone"]),
             (stale_action_item, ["k::1", "2026-03-02-gone"]),
         ]
