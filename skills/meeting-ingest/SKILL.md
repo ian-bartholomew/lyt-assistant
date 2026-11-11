@@ -211,7 +211,7 @@ It prints the summary path on success. Delete the temp files afterwards. Exit co
 - `0`: written.
 - `2`: already ingested. Report as skipped.
 - `3`: the migration lock is present. Stop the whole run and tell the user.
-- `4`: a same-day, same-slug collision couldn't be resolved. Report as FAILED with both UUIDs.
+- `4`: a same-day, same-slug collision couldn't be resolved. Report as FAILED with the UUID and the stderr message.
 - `1`: failure. Report the meeting, the topic and the stderr message in the run summary as FAILED, and carry on with the next meeting.
 
 ### Step 6 — Report
@@ -256,4 +256,4 @@ Use Obsidian wikilinks (`[[meetings/YYYY/MM/DD/<slug>]]`) so the user can click 
 Before running `meetings.py write`, verify:
 
 1. The transcript is non-empty.
-2. The slug is at least 3 chars (otherwise prepend `meeting-`).
+2. The slug is non-empty ASCII `[a-z0-9-]` (an empty result becomes `meeting`).
