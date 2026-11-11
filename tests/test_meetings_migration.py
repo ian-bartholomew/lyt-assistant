@@ -404,6 +404,21 @@ class RewriteLinksTest(unittest.TestCase):
         )
         self.assertEqual([r["anchor_dropped"] for r in records], [True, False, False])
 
+    def test_path_anchor_stops_at_colon_and_keeps_inner_dots(self):
+        dropped = f"meetings/{KICKOFF}/summary-project_kickoff.md"
+        kept = f"meetings/{KICKOFF}/summary-default.md"
+        new = "meetings/2026/04/06/kickoff.md"
+        self.check(
+            {
+                f"[r]({dropped}#Gone.)": f"[r]({new})",
+                f"see {dropped}#Gone: it says": f"see {new}: it says",
+                f"see {kept}#Risks: it says": f"see {new}#Risks: it says",
+                f"[k]({kept}#Risks.)": f"[k]({new}#Risks.)",
+                f"see {kept}#Risks. Next": f"see {new}#Risks. Next",
+                f"see {dropped}#Gone.": f"see {new}.",
+            }
+        )
+
     def test_anchor_from_dropped_file(self):
         text, records = mm.rewrite_links(
             f"[[meetings/{KICKOFF}/summary-project_kickoff#Risks]] [[meetings/{KICKOFF}/summary-project_kickoff#NOTES]]",

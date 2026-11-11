@@ -62,7 +62,7 @@ _LINK_RE = re.compile(
 _NET_RE = re.compile(rf"(?<![\w.-])meetings/(?P<a>{_ID})(?![A-Za-z0-9_])(?P<slash>/)?|(?<![\w-])(?P<b>{_ID})/")
 _NET_TAIL_RE = re.compile(r"[^\s)\]|\"'`>*,;:!?#]*")
 _WIKI_ANCHOR_RE = re.compile(r"#[^|\]]*")
-_PATH_ANCHOR_RE = re.compile(r"#[^\s)\]|\"'`>*,;!?]*")
+_PATH_ANCHOR_RE = re.compile(r"#[^\s)\]|\"'`>*,;:!?]*")
 _SHORTEST_RE = re.compile(r"\[\[\s*(?:summary|transcript)-|\]\(\s*<?(?:\./)?(?:summary|transcript)-")
 _LOOSE_RE = re.compile(r"(?<![\w.-])meetings/\d{4}-\d{2}-[^\s)\]|\"'`]*")
 _PROSE_RE = re.compile(rf"(?<![\w./-])({_ID})(?!\w)")
@@ -200,8 +200,11 @@ def _rewrite_line(line: str, id_map: dict) -> tuple:
             stem = f"{kind}-{match.group('name')}" if match.group("kind") else None
             had_md, anchor = bool(match.group("ext")), ""
             tail = (_WIKI_ANCHOR_RE if inside else _PATH_ANCHOR_RE).match(line, end)
-            if tail and len(tail.group(0).rstrip(".")) > 1:
-                anchor = tail.group(0) if inside else tail.group(0).rstrip(".")
+            found = tail.group(0) if tail else ""
+            if not inside and found.endswith(".") and re.match(_STOP_DOT, line[tail.end() - 1:]):
+                found = found[:-1]
+            if len(found) > 1:
+                anchor = found
                 end += len(anchor)
         new, dropped = _replacement(target, kind, stem, had_md or not inside, anchor)
         parts.append(line[pos:start])
