@@ -1,13 +1,13 @@
 ---
 name: meeting-ingest
-description: This skill should be used when the user asks to "ingest meetings", "pull zoom meetings", "sync zoom transcripts", "import zoom meetings", "process my zoom meetings", or wants to back-fill the `meetings/` folder from Zoom Cloud. Scans Zoom for the past 5 days, skips meetings that already have folders, and writes a folder + metadata + transcript + summary for each new meeting.
+description: This skill should be used when the user asks to "ingest meetings", "pull zoom meetings", "sync zoom transcripts", "import zoom meetings", "process my zoom meetings", or wants to back-fill the `meetings/` folder from Zoom Cloud. Scans Zoom for the past 5 days, skips meetings already in `meetings/`, and writes one summary file plus a transcript per meeting under `meetings/YYYY/MM/DD/`.
 version: 0.1.0
 allowed-tools: [Bash, Read, Write, Glob, mcp__claude_ai_Zoom_for_Claude__search_meetings, mcp__claude_ai_Zoom_for_Claude__get_meeting_assets]
 ---
 
 # Meeting Ingest Skill
 
-Pull Zoom transcripts from the past 5 days and write them to the vault's `meetings/` folder, skipping meetings that have already been ingested. For each new meeting, produce `_metadata.json`, `transcript-zoom.md`, and `summary-default.md` matching the existing vault convention.
+Pull Zoom transcripts from the past 5 days and write them to the vault's `meetings/` folder, skipping meetings that have already been ingested. For each new meeting, write one summary file (all metadata in its frontmatter) plus one transcript under `meetings/YYYY/MM/DD/`.
 
 ## When to Use
 
@@ -27,13 +27,20 @@ Invoke this skill when:
 
 The output format was validated on 2026-05-11. Match it exactly:
 
-- `/Users/ian.bartholomew/Documents/Work/meetings/2026-05-11-platform-standup/_metadata.json`
-- `/Users/ian.bartholomew/Documents/Work/meetings/2026-05-11-platform-standup/transcript-zoom.md`
-- `/Users/ian.bartholomew/Documents/Work/meetings/2026-05-11-platform-standup/summary-default.md`
+- `/Users/ian.bartholomew/Documents/Work/meetings/2026/05/11/platform-standup.md`
+- `/Users/ian.bartholomew/Documents/Work/meetings/2026/05/11/platform-standup.transcript.md`
 
-If unsure about any structural detail, read those three files first.
+If unsure about any structural detail, read those two files first.
 
 ## Workflow
+
+### Step 0 - Stop if the vault is unmigrated
+
+```bash
+find /Users/ian.bartholomew/Documents/Work/meetings -maxdepth 1 -type d -name '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-*'
+```
+
+If this prints anything, **stop**. Tell the user to run the meetings migration. Don't ingest anything: dedup can't see legacy folders, so every recent meeting would be written twice.
 
 ### Step 1 — Compute the time window
 
@@ -73,19 +80,19 @@ Keep a meeting only if **all** of:
 
 Drop meetings the user wasn't actually in (no `meeting_roles` or empty array).
 
-### Step 4 — Index already-ingested meetings
+### Step 4 - Skip already-ingested meetings
 
-Build a set of `meeting_uuid`s already present in `meetings/`:
+For each candidate, run:
 
 ```bash
-cd /Users/ian.bartholomew/Documents/Work
-for f in meetings/*/_metadata.json; do
-  [ -f "$f" ] || continue
-  jq -r 'select(.source == "zoom") | .meeting_uuid // empty' "$f"
-done | sort -u > /tmp/zoom_ingested_uuids.txt
+python3 "${CLAUDE_SKILL_DIR}/../../scripts/meetings.py" find-uuid --vault /Users/ian.bartholomew/Documents/Work <meeting_uuid>
 ```
 
-Skip any meeting whose `meeting_uuid` appears in that file. As a fallback for older folders without `meeting_uuid`, also collect existing folder names matching `YYYY-MM-DD-*` and use the folder-name pattern (date + slug) as a secondary check.
+(`${CLAUDE_SKILL_DIR}` expands to this skill's directory; if it reaches you unexpanded, use the base directory announced when the skill loaded.)
+
+Non-empty output (a summary path) means the meeting is already ingested: skip it.
+
+Secondary check, only for meetings ingested before UUIDs existed: skip if `meetings/YYYY/MM/DD/<slug>.md` exists **and** has no `meeting_uuid` in its frontmatter. If it has a different UUID, it's a different meeting and goes ahead (the writer adds the suffix).
 
 ### Step 5 — For each new meeting (sequential)
 
@@ -97,39 +104,22 @@ Call `mcp__claude_ai_Zoom_for_Claude__get_meeting_assets` with the `meeting_uuid
 
 If the result has no `transcript.transcript_items` (or empty) **and** `my_notes.content_markdown` is empty/whitespace-only, **skip** with reason "no content" and continue.
 
-#### 5b. Compute folder name
+#### 5b. Build the files and write them
+
+Compute:
 
 - `date_la` = the meeting's `meeting_start_time` (or `start_time`) converted to `America/Los_Angeles`, formatted `YYYY-MM-DD`.
 - `slug` = derived from `topic`:
   1. Strip any trailing `YYYY-MM-DD HH:MM(GMT...)` Zoom appends to ad-hoc meetings
-  2. Lowercase
-  3. Replace any run of non-alphanumeric chars with a single `-`
-  4. Trim leading/trailing `-`
-  5. Collapse repeated `-`
-- `folder` = `meetings/{date_la}-{slug}`
-- If `folder` already exists on disk, append `-{short_uuid}` where `short_uuid` is the first 8 chars of `meeting_uuid.replace("-", "").lower()`.
+  2. Transliterate to ASCII: `unicodedata.normalize("NFKD", s).encode("ascii", "ignore")`
+  3. Lowercase
+  4. Replace any run of characters outside `[a-z0-9]` with a single `-`
+  5. Trim leading/trailing `-`
+  6. If nothing is left, use `meeting`
 
-#### 5c. Write `_metadata.json`
+Build three things:
 
-```json
-{
-  "date": "<YYYY-MM-DD in LA>",
-  "duration": "<Hh Mm Ss derived from start_time/end_time>",
-  "meeting_name": "<slug>",
-  "source": "zoom",
-  "meeting_uuid": "<uuid>",
-  "meeting_number": <int>,
-  "host": "<host_name>",
-  "attendees": ["<user_name>", "..."],
-  "my_notes_url": "<my_notes.file_link or null>"
-}
-```
-
-Pretty-print with 2-space indent.
-
-#### 5d. Write `transcript-zoom.md`
-
-Frontmatter:
+**Transcript.** Keep its own frontmatter block as part of the string:
 
 ```yaml
 ---
@@ -156,21 +146,7 @@ Body rules:
 - Within a same-speaker block, if the gap between two consecutive items is **> 30 seconds**, split into two paragraphs (still under the same speaker header). The second paragraph gets its own `[HH:MM:SS]` line.
 - Separate blocks with a blank line.
 
-#### 5e. Write `summary-default.md`
-
-Frontmatter:
-
-```yaml
----
-meeting: <slug>
-date: <YYYY-MM-DD>
-template: default
-provider: zoom-transcript
-source: zoom
----
-```
-
-Body sections (in this order — omit a section only if there's truly nothing for it):
+**Summary body.** No frontmatter: the writer builds it from `metadata`. Sections, in this order (omit a section only if there's truly nothing for it):
 
 ```markdown
 ## Meeting Summary: <Topic>
@@ -195,12 +171,48 @@ Body sections (in this order — omit a section only if there's truly nothing fo
 ...
 ```
 
-Optional sections — include when clearly signaled in the transcript:
+Optional sections, included when clearly signaled in the transcript:
 
-- `### Next Milestone (early signal)` — when participants discuss what's coming next
-- `### Follow-ups` — open threads that didn't reach a decision
+- `### Next Milestone (early signal)`: when participants discuss what's coming next
+- `### Follow-ups`: open threads that didn't reach a decision
 
 Synthesize from the transcript only. Do not invent facts. If a speaker is paraphrased, attribute it. Lift any direct quote that's load-bearing (e.g., a CTO commitment, a specific quantitative claim).
+
+**Metadata.** A JSON object with these keys:
+
+```json
+{
+  "meeting": "<slug>",
+  "date": "<YYYY-MM-DD in LA>",
+  "template": "default",
+  "provider": "zoom-transcript",
+  "source": "zoom",
+  "duration": "<Hh Mm Ss derived from start_time/end_time>",
+  "meeting_name": "<slug>",
+  "meeting_uuid": "<uuid>",
+  "meeting_number": <int>,
+  "host": "<host_name>",
+  "attendees": ["<user_name>", "..."],
+  "my_notes_url": "<my_notes.file_link or null>"
+}
+```
+
+Write the metadata (JSON), the summary body and the transcript to three temp files under `$TMPDIR` with the Write tool. Then run:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/../../scripts/meetings.py" write \
+  --vault /Users/ian.bartholomew/Documents/Work \
+  --date <date_la> --slug <slug> \
+  --meta-file <meta.json> --summary-file <summary.md> --transcript-file <transcript.md>
+```
+
+It prints the summary path on success. Delete the temp files afterwards. Exit codes:
+
+- `0`: written.
+- `2`: already ingested. Report as skipped.
+- `3`: the migration lock is present. Stop the whole run and tell the user.
+- `4`: a same-day, same-slug collision couldn't be resolved. Report as FAILED with both UUIDs.
+- `1`: failure. Report the meeting, the topic and the stderr message in the run summary as FAILED, and carry on with the next meeting.
 
 ### Step 6 — Report
 
@@ -210,18 +222,18 @@ After processing all meetings, print a summary:
 ## Ingest report (<FROM_LA> → <TODAY_LA>)
 
 **Created (<N>):**
-- `[[2026-05-11-platform-standup]]` — Platform Standup (18 min)
+- `[[meetings/2026/05/11/platform-standup]]` - Platform Standup (18 min)
 - ...
 
 **Skipped — already ingested (<N>):**
-- `[[2026-05-08-...]]`
+- `[[meetings/2026/05/08/...]]`
 
 **Skipped — no content (<N>):**
 - The Golden Zone (recurring calendar block, no transcript)
 - ...
 ```
 
-Use Obsidian wikilinks (`[[folder-name]]`) so the user can click straight through.
+Use Obsidian wikilinks (`[[meetings/YYYY/MM/DD/<slug>]]`) so the user can click straight through.
 
 ## Edge Cases
 
@@ -229,7 +241,7 @@ Use Obsidian wikilinks (`[[folder-name]]`) so the user can click straight throug
 - **Meeting still processing**: if `get_meeting_assets` returns `transcript: null` but the meeting just ended, skip with reason "processing" and tell the user to re-run later.
 - **Permission error from Zoom (403)**: log it, skip, continue. Don't abort the whole run.
 - **Pagination**: if `next_page_token` is non-empty, keep calling `search_meetings` until it isn't. Limit to 5 pages defensively.
-- **Slug collisions on same date**: append the short UUID. Never overwrite an existing folder.
+- **Slug collisions on same date**: `meetings.py` appends the short UUID and never overwrites an existing file.
 
 ## Anti-Patterns (Don't)
 
@@ -241,8 +253,7 @@ Use Obsidian wikilinks (`[[folder-name]]`) so the user can click straight throug
 
 ## Quick sanity check before writing files
 
-Before each `Write`, verify:
+Before running `meetings.py write`, verify:
 
-1. The target folder doesn't already exist (or apply the `-{short_uuid}` collision suffix).
-2. The transcript is non-empty.
-3. The slug is at least 3 chars (otherwise prepend `meeting-`).
+1. The transcript is non-empty.
+2. The slug is at least 3 chars (otherwise prepend `meeting-`).

@@ -1,6 +1,6 @@
 ---
 name: meeting-action-items
-description: This skill should be used when the user asks to "review meeting action items", "process meeting follow-ups", "extract action items from meetings", "make todos from meetings", or wants to convert recent meeting action items into Todoist tasks. Scans `meetings/` for summaries in a configurable lookback window (default: since last run, fallback 2 days), extracts items from "Action Items" sections, and triages each via AskUserQuestion (todo / dismiss / skip). Already-handled items are tracked in `.lyt-assistant/_action-item-state.json` so they don't re-appear.
+description: This skill should be used when the user asks to "review meeting action items", "process meeting follow-ups", "extract action items from meetings", "make todos from meetings", or wants to convert recent meeting action items into Todoist tasks. Scans `meetings/YYYY/MM/DD/<slug>.md` summaries (not `*.transcript.md`) in a configurable lookback window (default: since last run, fallback 2 days), extracts items from "Action Items" sections, and triages each via AskUserQuestion (todo / dismiss / skip). Already-handled items are tracked in `.lyt-assistant/_action-item-state.json` so they don't re-appear.
 version: 0.10.0
 argument-hint: "[--days N | --since YYYY-MM-DD]"
 allowed-tools: [Bash, Read, Write, Edit, Glob, Grep, AskUserQuestion]

@@ -56,7 +56,7 @@ The rule for each entry: if the stored hash equals the hash of the file **before
 
 ### Definition of done
 
-Baselines are captured with the old 2.18.2 code, run from the plugin cache (`~/.claude/plugins/cache/ian-bartholomew-lyt-assistant/lyt-assistant/2.18.2/`), before the migration. After `--apply`, the same commands run with the new code from the lyt-assistant checkout at the release tag, and each result must match:
+Baselines are captured with the old 2.18.2 code, run from the plugin cache (`~/.claude/plugins/cache/ian-bartholomew-lyt-assistant/lyt-assistant/2.18.2/`) with `UV_PROJECT_ENVIRONMENT` set to a path outside the plugin cache, before the migration. After `--apply`, the same commands run with the new code from the lyt-assistant checkout at the rehearsed SHA, and each result must match:
 
 - `compile-meetings.py --dry-run` and `compile.py --dry-run` report the same to-compile set as the baseline (nothing new).
 - Every key in `_action-item-state.json` is still there with the same status (todo, dismissed, skipped), apart from key moves listed in `plan.json`. `meeting_action_items.py list --since 2000-01-01` returns the same set of pending item keys as the baseline.
@@ -92,8 +92,9 @@ Baselines are captured with the old 2.18.2 code, run from the plugin cache (`~/.
   `compile-meetings.py` and `meeting_action_items.py` both use these helpers instead of walking directories themselves.
 
   Add two more helpers that become the only way meetings get written and found: `write_meeting()` (filename, collision suffix, merged frontmatter) and `find_meeting_by_uuid()`. Expose both through a small CLI, `scripts/meetings.py`. The migration script and `meeting-ingest` both go through it, so they produce identical files and dedup doesn't parse YAML in shell. Its interface:
-  - `meetings.py write --vault <path>` reads one JSON object on stdin: `date` (`YYYY-MM-DD`, Los Angeles time), `slug`, `metadata` (object, must include `meeting_uuid`), `summary_body` (string, or `null` for a stub) and `transcript` (string, or `null`). It prints the summary path on stdout. Exit 0 on success, 2 if the final path (after the collision suffix) already exists, 1 on any other error.
+  - `meetings.py write --vault <path> --date <YYYY-MM-DD, Los Angeles time> --slug <slug> --meta-file <json> [--summary-file <md>] [--transcript-file <md>]`. The meta file is one JSON object and must include `meeting_uuid`. Leave out `--summary-file` for a stub, and `--transcript-file` for no transcript. It prints the summary path on stdout. Exit codes: 0 written, 2 already ingested (same `meeting_uuid` at the final path), 3 migration lock present, 4 same-day collision couldn't be resolved, 1 any other error.
   - `meetings.py find-uuid --vault <path> <uuid>` prints the summary path of the matching meeting, or nothing. Exit 0 either way, 1 on error.
+  - `plan.json` and `migration.log` live in `~/.local/share/lyt-assistant-migration/` (`--log-dir`), outside the vault and the state dir, so a restore doesn't take them with it.
 
   The listing helper raises a clear error if any legacy `meetings/YYYY-MM-DD-*` folder exists. Every Python reader then stops loudly on an unmigrated vault instead of quietly finding zero meetings.
 - `scripts/compile-meetings.py`:
@@ -103,9 +104,9 @@ Baselines are captured with the old 2.18.2 code, run from the plugin cache (`~/.
 - `skills/meeting-action-items/meeting_action_items.py`: the scan walks the tree and filters by the date taken from the path. It keeps writing `meeting_dir` as the meeting ID, and the display label is unchanged. It never advances `last_run` when the legacy-folder error fires. Today `apply` sets `last_run` (line 489) even when it saw zero meetings, which would make the next window skip recent meetings. Update the tests and the fixture vault.
 - `skills/meeting-ingest/SKILL.md`:
   - New first step: **stop** if any legacy `meetings/YYYY-MM-DD-*` folder exists, and tell the user to run the migration. This guards against the duplicate re-ingest anti-goal.
-  - Step 4 dedup calls `scripts/meetings.py find-uuid`. The old secondary check, which matched on folder name, becomes a check on meeting ID.
-  - Steps 5b to 5e call `scripts/meetings.py write`, which picks the path (`meetings/{YYYY}/{MM}/{DD}/{slug}.md`) and writes one summary file (frontmatter merged) plus `<slug>.transcript.md`.
-  - The Step 6 report links each meeting by its full summary path, not `[[folder-name]]` (my call: the bare form never resolved in Obsidian).
+  - Step 4 dedup calls `scripts/meetings.py find-uuid`. The secondary check, for meetings ingested before UUIDs, skips only if `<slug>.md` exists on that date and has no `meeting_uuid`.
+  - Steps 5b to 5e become one step: build the metadata, summary body and transcript in temp files, then call `scripts/meetings.py write`, which picks the path (`meetings/{YYYY}/{MM}/{DD}/{slug}.md`) and writes one summary file (frontmatter merged) plus `<slug>.transcript.md`. Exit 2 is reported as skipped, 4 and 1 as FAILED, and 3 stops the run.
+  - The Step 6 report links each meeting by its full summary path, `[[meetings/YYYY/MM/DD/<slug>]]`, not `[[folder-name]]` (my call: the bare form never resolved in Obsidian).
 - `skills/ingest/SKILL.md`, `skills/meeting-action-items/SKILL.md`, `lib/agents-schema.md`: update the layout descriptions and examples.
 - New `scripts/migrate-meetings-layout.py` (below), with tests against a synthetic fixture vault.
 - Migration lock, `<state dir>/migration.lock`, holding the PID of the migration process:
@@ -133,9 +134,9 @@ Each skill that reads meetings first checks for legacy `meetings/YYYY-MM-DD-*` f
 
 `--vault` and `--state-dir` are required flags with no defaults, so a rehearsal can never touch the real vault by accident. The script also refuses to run if `MEMORY_VAULT_DIR` or `LYT_STATE_DIR` is set to something other than those flags.
 
-Every run starts with a pre-scan that computes the expected counts from the vault itself: meetings, summaries and transcripts dropped, stubs, link rewrites per file, action-item key moves, state hashes to refresh (and how many stored hashes the frozen helper reproduces), and ignored references. It also lists in-scope files that already have uncommitted git changes, since the vault commit after migration will include those changes too. The dry run (the default) prints the counts first, then the details, and saves the whole plan as `plan.json` in `<state dir>/migration/`.
+Every run starts with a pre-scan that computes the expected counts from the vault itself: meetings, summaries and transcripts dropped, stubs, link rewrites per file, action-item key moves, state hashes to refresh (and how many stored hashes the frozen helper reproduces), and ignored references. It also lists in-scope files that already have uncommitted git changes, since the vault commit after migration will include those changes too. The dry run (the default) prints the counts first, then the details, and saves the whole plan as `plan.json` in the log dir (`--log-dir`, default `~/.local/share/lyt-assistant-migration/`).
 
-`plan.json` is deterministic: sorted keys, sorted lists, no timestamps. It records the SHA-256 of every source file the migration reads or rewrites. `--apply` recomputes the plan and refuses unless it's byte-identical to the saved `plan.json`, so what runs is exactly what was reviewed, on exactly the bytes that were reviewed. Each run appends to `<state dir>/migration/migration.log`.
+`plan.json` is deterministic: sorted keys, sorted lists, no timestamps. It records the SHA-256 of every source file the migration reads or rewrites. `--apply` recomputes the plan and refuses unless it's byte-identical to the saved `plan.json`, so what runs is exactly what was reviewed, on exactly the bytes that were reviewed. Each run appends to `migration.log` in the same log dir.
 
 ### Pre-scan refusals
 
@@ -172,9 +173,7 @@ Scope: every `.md` file in the vault, including `raw/` and the summary files the
 1. **Lock.** Create `<state dir>/migration.lock` with this process's PID. Refuse if a lock already exists.
 2. **Preconditions.** Refuse to run, and remove the lock (nothing has changed yet), if:
    - no legacy folders exist, or `meetings/YYYY/` folders already exist;
-   - Obsidian is running (`pgrep -x Obsidian`);
-   - any Claude Code process is running. Match on the process name (`pgrep -x claude`), not the full command line, because the checkout path can contain `.claude`. The rehearsal confirms the match catches a live session and not the script itself;
-   - a `flush.py`, `compile.py` or `compile-meetings.py` process is running (`pgrep -f`);
+   - the process check finds a running Obsidian (the app and its helpers), Claude or Codex process, or a `flush.py`, `compile.py`, `compile-meetings.py`, `meeting_action_items.py` or `meetings.py write` process. The check is `default_process_check` in `scripts/meetings_migration.py`. It's `ps -axww`-based, so it catches the launching session and the desktop app (plain `pgrep` skips its own ancestors). It fails closed: if `ps` errors or returns empty output, that counts as a refusal. `--check-preconditions` runs only this check, takes no lock and writes nothing, so the rehearsal can prove it against a live session. `--rehearsal` skips only this check, and refuses outright if `--vault` or `--state-dir` is the real vault or state dir;
    - the recomputed plan differs from the saved `plan.json`.
 3. **Clone.** Make the APFS clones (see Rollback) and record their paths in the migration log. From here on, any failure keeps the lock.
 4. **Write.** Write every new summary and transcript in its final form, with the link rewrites inside them already applied. Rewrite links in every other in-scope file. Apply any action-item key moves. The legacy folders are still in place.
@@ -195,13 +194,25 @@ On any failure after step 3 the script stops, **leaves the lock in place**, and 
 
 The script takes its own APFS clones in step 3, after the lock and the preconditions, so the clone is always fresh and always belongs to this run: `cp -c -pR` (`-p` keeps mtimes) to `~/Documents/Work.pre-meetings-<ts>` and `~/.local/share/lyt-assistant.pre-meetings-<ts>`. Clones are instant and byte-exact, and they take no extra space until files diverge. They also hold the recordings.
 
-To roll back, swap each clone into place with two `mv` commands (current → `.failed-<ts>`, clone → original name), then remove `migration.lock` from the restored state dir (the state clone was taken while the lock existed). The script prints these commands on failure, with the real paths filled in.
+To roll back, swap each clone into place with two `mv` commands (current → `.failed-<ts>`, clone → original name), then remove `migration.lock` from the restored state dir (the state clone was taken while the lock existed). The script prints these commands on failure, with the real paths filled in, and logs them to `migration.log`.
+
+If the apply fails, open no Claude session, Codex or Obsidian until the restore commands have run. A 2.18.2 session would ignore the lock.
+
+**Lock present, no FAILED or ABORTED line in the log** (the apply was killed hard): read the last `step=` line and the restore commands from `migration.log`, then run the restore commands as logged. They only name clones that finished, so they're safe from any step. If the log has no restore commands, the clones never finished and nothing was written: just `rm -f` the lock.
+
+**After a successful apply:** the restore commands are in `~/.local/share/lyt-assistant-migration/migration.log`. Anything written after the apply (new meetings, compiles) is lost by the swap. Copy those files out of `<vault>.failed-<ts>` by hand.
+
+**Code rollback:** `git revert` the release and PR 1 merge commits on main, push, then `claude plugin update`. The marketplace installs main HEAD, so there's no version pin. Before sitting step 5, copy `~/.claude/plugins/cache/ian-bartholomew-lyt-assistant/lyt-assistant/2.18.2` to `~/.local/share/lyt-assistant-migration/plugin-2.18.2` in case the update prunes it. The downgrade can't be rehearsed without touching the live install.
 
 The rollback window closes when sync resumes (sitting step 10). Sync keeps its own database outside the vault, so once other devices have seen the new tree, swapping the clone back gives a mix of both layouts. After that point, fix forward.
 
-Code rollback: reinstall lyt-assistant 2.18.2 (exact `claude plugin` command confirmed in the rehearsal). Then `git revert` the dotfiles skill change. New-layout code against an old-layout vault stops loudly, thanks to the legacy-folder errors, so nothing silently skips meetings in between.
+Code rollback: see the runbook above, then `git revert` the dotfiles skill change. New-layout code against an old-layout vault stops loudly, thanks to the legacy-folder errors, so nothing silently skips meetings in between.
 
-The clones are deleted by hand after 30 days. A Todoist reminder is created as part of the rollout.
+Sync is switched off inside each clone. Recover recordings or memos with `cp` from the clone, and never open a clone in Obsidian.
+
+The clones and the `.failed-<ts>` trees are deleted by hand after 30 days. A Todoist reminder is created as part of the rollout.
+
+**Backups:** Time Machine has no destination (`tmutil destinationinfo`, 2026-11-09), and the vault repo has no remote. The clones on the same disk are the only backup. Ian accepted this risk on 2026-11-10. It's accepted, not mitigated.
 
 ### Tests
 
@@ -221,24 +232,35 @@ Run against a synthetic fixture vault that covers: two summaries, two transcript
    - capture the old-code baseline, running the "Definition of done" commands from the 2.18.2 plugin cache;
    - run the dry run, check the counts (33 of 33 hashes reproduced), then `--apply`;
    - run the "Definition of done" commands from the checkout and compare;
-   - confirm `pgrep -x claude` catches a live session and not the script, the plugin update and downgrade commands, that plugin auto-update is off, and how long the run takes.
+   - run `--check-preconditions` from a live session and confirm it refuses (it must catch the session and not the script itself), confirm the plugin update command, and time the run.
 
-   Delete the scratch copies afterwards.
-2. **Release PR 1.** Merge lyt-assistant PR 1 (after `pr-gate`) and cut the release. Don't update the plugin yet. Auto-update being off means no session picks it up early.
+   Delete the scratch copies after PR 2's snippets are checked against them.
+2. **Approve PR 1 and the release PR.** Both are approved but unmerged; both merge at sitting step 5. The release is a separate `chore(release): 3.0.0` PR, so main never carries 3.0.0 while the vault is legacy. Rolling back to 2.18.2 also drops #40 (Codex transcript extraction), which the release carries.
+   - Turn plugin auto-update off for `ian-bartholomew-lyt-assistant` (Claude), and disable `lyt-assistant@ian-bartholomew-lyt-assistant` in `~/.codex/config.toml`. Auto-update was on when checked, and Codex runs the plugin's hooks from its own marketplace clone. Both come back after the sitting.
+   - Commit the vault's outstanding changes. Never stash them (882 dirty entries on 2026-11-09): a stash would hide files from the migration and bring legacy paths back on pop. The migration commit then holds only migration changes.
+   - Capture the recent Zoom UUIDs (the input for sitting step 9) before Claude is closed for the sitting.
 3. **Stage PR 2.** Open the dotfiles skill PR, run `pr-gate`, leave it unmerged. In `~/.dotfiles`, commit or stash the uncommitted changes on `main` and remove `end-of-day/SKILL.md.orig`.
 
 ### The sitting
 
 In one go from a plain terminal, with no `/start-of-day` or `/end-of-day` in between. Budget the rehearsal's run time plus about 30 minutes.
 
-1. **Close everything.** Quit every Claude Code session and desktop Obsidian.
+1. **Close everything.** Quit every Claude Code session, Codex (the app-server daemon included) and desktop Obsidian. Check `launchctl list | grep -i -e lyt -e codex` and `crontab -l` for scheduled jobs.
 2. **Pause sync.** Turn off Obsidian Sync in the settings on every other device (phone included). Closing the app isn't enough, because mobile can sync in the background.
 3. **Baseline.** With 2.18.2 still installed, run the "Definition of done" commands from the plugin cache against the real vault and save their output.
-4. **Migrate.** Dry run, check the counts, then `--apply` with `--vault ~/Documents/Work --state-dir ~/.local/share/lyt-assistant`. On failure, run the printed restore commands and stop: the old code is still installed, so the restore is the whole rollback.
-5. **Update the plugin** to the PR 1 release.
+4. **Migrate.** Dry run, check the counts, then go/no-go, then `--apply` with `--vault ~/Documents/Work --state-dir ~/.local/share/lyt-assistant`. On failure, open no Claude session, Codex or Obsidian until the restore commands have run (a 2.18.2 session would ignore the lock), then run the printed restore commands and stop: the old code is still installed, so the restore is the whole rollback.
+
+   **Go/no-go before `--apply`.** All four must hold:
+   - (a) `git -C <worktree> diff --stat <rehearsed SHA> -- scripts skills hooks lib` is empty and `git -C <worktree> status --porcelain` is empty (the worktree is where the apply runs);
+   - (b) the dry-run counts equal fresh `find`/`jq` derivations (the rehearsal's count commands, against the live paths);
+   - (c) `dirty_files` is empty, or Ian accepts each entry;
+   - (d) the dry run reports no refusal.
+
+   Any no: abort. Abort means Sync back on, auto-update and the Codex plugin stay off until the next attempt, PR 1, the release PR and PR 2 stay unmerged, and there's nothing else to undo.
+5. **Update the plugin.** In order: copy the 2.18.2 cache (see "Code rollback"), merge PR 1, rebase and merge the release PR, diff `origin/main` against the rehearsed SHA (must be empty), then update the plugin.
 6. **Merge PR 2** with `gh pr merge --squash --admin` (signed-commit ruleset), then `git pull` in `~/.dotfiles` (stow symlinks make that live).
 7. **Verify.** Run the "Definition of done" commands from the checkout and compare them with the step 3 baseline.
-8. **Vault docs and commit.** Update the "Meeting Notes" section and the folder table in the vault's `CLAUDE.md` and `AGENTS.md`, and add `*.wav` to the vault `.gitignore`. Commit `meetings/`, every path in `plan.json`, the two docs and `.gitignore`, and nothing else.
+8. **Vault docs and commit.** Update the "Meeting Notes" section and the folder table in the vault's `CLAUDE.md` and `AGENTS.md`, and add `*.wav` to the vault `.gitignore`. Commit only the paths in `plan.json` (`git add -- <paths>` from the plan, not `git add -A`), plus `meetings/`, the two docs and `.gitignore`. The exact replacement text is in `2026-11-09-meetings-vault-instructions.md`.
 9. **Ingest check.** In a new Claude session, run `meeting-ingest` once. It must write nothing for meetings that existed at baseline.
 10. **Resume sync.** This closes the rollback window. Open desktop Obsidian and let it finish syncing. Then turn sync back on for the other devices one at a time, re-running the legacy-folder check after each. If a device pushed `meetings/YYYY-MM-DD-*` folders back, they're stale copies (their content is in the clone): delete them, let the deletion sync, and re-run the check before the next device.
 11. **Reminders.** Create Todoist reminders for deleting the clones and for the follow-up removal release, both 30 days out. Cut that release only once step 10 has passed on every device.
