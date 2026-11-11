@@ -140,6 +140,27 @@ class PlanTest(unittest.TestCase):
         self.assertIn(("wiki/_log.md", "meetings/2026-01-01-gone/summary-default.md"), texts)
         self.assertIn(("wiki/_log.md", "meetings/2026-04-*/"), texts)
         self.assertIn(("raw/daily/2026-05-11.md", "2026-04-14-standup"), texts)
+        self.assertIn(
+            {
+                "file": "wiki/_log.md",
+                "line": 4,
+                "text": "meetings/2026-04-15-recorded/recording.flac",
+                "reason": "dropped-file",
+            },
+            self.plan["ignored"],
+        )
+
+    def test_markdown_link_anchor_dropped_in_plan(self):
+        with TemporaryDirectory() as tmp:
+            vault, state = build_vault(Path(tmp), git=False)
+            (vault / "wiki" / "c.md").write_text(
+                f"[r](meetings/{KICKOFF}/summary-project_kickoff.md#Risks).\n"
+            )
+            plan, out = mm.build_plan(vault, state)
+        self.assertEqual(out["wiki/c.md"].decode(), "[r](meetings/2026/04/06/kickoff.md).\n")
+        files = [e["file"] for e in plan["anchors_dropped"]["entries"]]
+        self.assertEqual(plan["anchors_dropped"]["count"], 2)
+        self.assertIn("wiki/c.md", files)
 
     def test_undecodable_is_ignored(self):
         with TemporaryDirectory() as tmp:
@@ -323,6 +344,58 @@ class RewriteLinksTest(unittest.TestCase):
             with self.subTest(old=old):
                 self.assertEqual(self.rewrite(old), new)
 
+    def check(self, cases):
+        for old, new in cases.items():
+            with self.subTest(old=old):
+                text, records = mm.rewrite_links(old, self.ids)
+                self.assertEqual(text, new)
+                self.assertEqual(undo(text, records), old)
+
+    def test_sentence_ending_period(self):
+        self.check(
+            {
+                f"Ingested meetings/{KICKOFF}/summary-default.md.": "Ingested meetings/2026/04/06/kickoff.md.",
+                f"meetings/{KICKOFF}/summary-default.md. Next": "meetings/2026/04/06/kickoff.md. Next",
+                f"meetings/{KICKOFF}/summary-default.": "meetings/2026/04/06/kickoff.md.",
+                f"meetings/{KICKOFF}/summary-v1.2.md.": "meetings/2026/04/06/kickoff.md.",
+                f"meetings/{KICKOFF}/summary-project_kickoff.md#Risks.": "meetings/2026/04/06/kickoff.md.",
+            }
+        )
+
+    def test_widened_delimiters(self):
+        path = f"meetings/{KICKOFF}/summary-default.md"
+        new = "meetings/2026/04/06/kickoff.md"
+        self.check(
+            {
+                f"`{path}`": f"`{new}`",
+                f"{path}, next": f"{new}, next",
+                f"{path}; next": f"{new}; next",
+                f"{path}: notes": f"{new}: notes",
+                f"**{path}**": f"**{new}**",
+                f"[x](<{path}>)": f"[x](<{new}>)",
+                f"see {path}!": f"see {new}!",
+                f"see {path}?": f"see {new}?",
+                f"see meetings/{KICKOFF}/.": f"see {new}.",
+                f"see meetings/{KICKOFF}.": f"see {new}.",
+                f"see meetings/{KICKOFF}/, then": f"see {new}, then",
+                f"`meetings/{KICKOFF}/`": f"`{new}`",
+            }
+        )
+
+    def test_path_form_anchors(self):
+        text, records = mm.rewrite_links(
+            f"[r](meetings/{KICKOFF}/summary-project_kickoff.md#Risks) "
+            f"[n](meetings/{KICKOFF}/summary-project_kickoff.md#notes) "
+            f"[d](meetings/{KICKOFF}/summary-default.md#Risks)",
+            self.ids,
+        )
+        self.assertEqual(
+            text,
+            "[r](meetings/2026/04/06/kickoff.md) [n](meetings/2026/04/06/kickoff.md#notes) "
+            "[d](meetings/2026/04/06/kickoff.md#Risks)",
+        )
+        self.assertEqual([r["anchor_dropped"] for r in records], [True, False, False])
+
     def test_anchor_from_dropped_file(self):
         text, records = mm.rewrite_links(
             f"[[meetings/{KICKOFF}/summary-project_kickoff#Risks]] [[meetings/{KICKOFF}/summary-project_kickoff#NOTES]]",
@@ -355,6 +428,19 @@ class RewriteLinksTest(unittest.TestCase):
         self.assertEqual(
             mm.find_old_references(text, {STANDUP, KICKOFF}), [f"[[{STANDUP}", f"meetings/{KICKOFF}/"]
         )
+
+    def test_find_old_references_uses_the_net(self):
+        text = f"../{KICKOFF}/summary-default.md and meetings/{KICKOFF}/notes.txt\n`meetings/{STANDUP}/`"
+        self.assertEqual(
+            mm.find_old_references(text, {STANDUP, KICKOFF}),
+            [f"{KICKOFF}/summary-default.md", f"meetings/{KICKOFF}/notes.txt", f"meetings/{STANDUP}/"],
+        )
+
+    def test_action_item_moves_are_deduped(self):
+        old = f"## Action Items\n\n- [ ] see [[{STANDUP}]]\n- [ ] see [[{STANDUP}]]\n"
+        new = mm.rewrite_links(old, self.ids)[0]
+        key = mm._ai.key_for(TWO, mm._ai.normalize(f"- [ ] see [[{STANDUP}]]"))
+        self.assertEqual(len(mm._action_item_moves(TWO, old, new, {key: {}})), 1)
 
 
 class RefusalTest(unittest.TestCase):
@@ -416,6 +502,25 @@ class RefusalTest(unittest.TestCase):
         def frontmatter_link(v, s):
             self.edit_summary(v, STANDUP, "summary-standup.md", "template: standup", 'related: "[[2026-04-06-kickoff]]"')
 
+        def uncovered(v, s):
+            (v / "wiki" / "concepts" / "b.md").write_text(f"ok\nsee meetings/{KICKOFF}/notes.txt\n")
+
+        def relative(v, s):
+            (v / "wiki" / "concepts" / "b.md").write_text(f"see ../{KICKOFF}/summary-default.md\n")
+
+        def uncovered_in_summary(v, s):
+            self.edit_summary(v, TWO, "summary-default.md", "## Summary", f"## Summary\n\nmeetings/{KICKOFF}/x.txt")
+
+        def relative_md(v, s):
+            (v / "wiki" / "concepts" / "b.md").write_text("see [s](summary-default.md)\n")
+
+        def relative_md_dot(v, s):
+            (v / "wiki" / "concepts" / "b.md").write_text("see [t](./transcript-medium.md)\n")
+
+        def bom_metadata(v, s):
+            path = v / "meetings" / KICKOFF / "_metadata.json"
+            path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+
         def stale_state(v, s):
             self.edit_json(s / "state.json", lambda d: d["meetings_ingested"].update({"2026-03-01-gone": {"hash": "x"}}))
 
@@ -436,6 +541,12 @@ class RefusalTest(unittest.TestCase):
             (colon, [f"meetings/{STANDUP}/summary-standup.md", "line 4"]),
             (shortest, ["wiki/concepts/b.md", "line 1"]),
             (shortest_in_summary, [f"meetings/{TWO}/summary-default.md"]),
+            (uncovered, ["wiki/concepts/b.md", "line 2", f"meetings/{KICKOFF}/notes.txt"]),
+            (relative, ["wiki/concepts/b.md", "line 1"]),
+            (uncovered_in_summary, [f"meetings/{TWO}/summary-default.md", "line 8"]),
+            (relative_md, ["wiki/concepts/b.md", "line 1"]),
+            (relative_md_dot, ["wiki/concepts/b.md", "line 1"]),
+            (bom_metadata, [f"meetings/{KICKOFF}/_metadata.json"]),
             (frontmatter_link, [f"meetings/{STANDUP}/summary-standup.md", "frontmatter"]),
             (stale_state, ["2026-03-01-gone"]),
             (stale_action_item, ["k::1", "2026-03-02-gone"]),
@@ -443,6 +554,11 @@ class RefusalTest(unittest.TestCase):
         for mutate, needles in cases:
             with self.subTest(mutate.__name__):
                 self.refuse(mutate, *needles)
+
+    def test_git_failure_other_than_not_a_repo_refuses(self):
+        failed = mock.Mock(returncode=128, stdout="", stderr="fatal: detected dubious ownership in repository")
+        with mock.patch.object(mm.subprocess, "run", return_value=failed):
+            self.refuse(lambda v, s: None, "dubious ownership")
 
     def test_duplicate_destination(self):
         with mock.patch.object(mm.meetings, "transcript_path_for", lambda summary: summary):

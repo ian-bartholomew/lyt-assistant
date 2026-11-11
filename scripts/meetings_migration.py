@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -38,15 +39,21 @@ STATE_SHA_KEY = "$STATE_DIR/state.json"
 WORKSPACE_REL = ".obsidian/workspace.json"
 
 _ID = r"\d{4}-\d{2}-\d{2}-[a-z0-9-]+"
-_NAME = r"[A-Za-z0-9_.-]+?"
+_NAME = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*?"
+# A "." only ends a path when it ends the sentence, so "summary-v1.2.md" keeps its dots.
+_STOP_DOT = r"\.(?=\s|$)"
 _LINK_RE = re.compile(
     rf"(?<![\w.-])meetings/(?P<pid>{_ID})/(?P<kind>summary|transcript)-(?P<name>{_NAME})(?P<ext>\.md)?"
-    rf"(?=[#|\])\"'\s]|$)"
-    rf"|(?<![\w.-])meetings/(?P<fid>{_ID})(?:/(?![\w.-])|(?![\w./-]))"
+    rf"(?=[#|\])\"'\s`,;:*>!?]|{_STOP_DOT}|$)"
+    rf"|(?<![\w.-])meetings/(?P<fid>{_ID})(?:/(?![\w-]|\.(?!\s|$))|(?![\w/-]|\.(?!\s|$)))"
     rf"|\[\[(?P<bid>{_ID})(?P<banchor>#[^|\]]*)?(?=\||\]\])"
 )
-_ANCHOR_RE = re.compile(r"#[^|\]]*")
-_SHORTEST_RE = re.compile(r"\[\[\s*(?:summary|transcript)-")
+# Any snapshot ID used as a path; a hit no link rewrite covers is refused.
+_NET_RE = re.compile(rf"(?<![\w.-])meetings/(?P<a>{_ID})(?![A-Za-z0-9_])(?P<slash>/)?|(?<![\w-])(?P<b>{_ID})/")
+_NET_TAIL_RE = re.compile(r"[^\s)\]|\"'`>*,;:!?#]*")
+_WIKI_ANCHOR_RE = re.compile(r"#[^|\]]*")
+_PATH_ANCHOR_RE = re.compile(r"#[^\s)\]|\"'`>*,;!?]*")
+_SHORTEST_RE = re.compile(r"\[\[\s*(?:summary|transcript)-|\]\(\s*<?(?:\./)?(?:summary|transcript)-")
 _LOOSE_RE = re.compile(r"(?<![\w.-])meetings/\d{4}-\d{2}-[^\s)\]|\"'`]*")
 _PROSE_RE = re.compile(rf"(?<![\w./-])({_ID})(?!\w)")
 _HEADING_RE = re.compile(r"^#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
@@ -151,7 +158,7 @@ def _anchors(text: str) -> frozenset:
 
 
 def _has_anchor(anchors: frozenset, anchor: str) -> bool:
-    ref = anchor[1:]
+    ref = urllib.parse.unquote(anchor[1:])
     key = ref.lower() if ref.startswith("^") else ref.split("#")[-1].strip().lower()
     return key in anchors
 
@@ -182,9 +189,10 @@ def _rewrite_line(line: str, id_map: dict) -> tuple:
             kind = match.group("kind") or "folder"
             stem = f"{kind}-{match.group('name')}" if match.group("kind") else None
             had_md, anchor = bool(match.group("ext")), ""
-            tail = _ANCHOR_RE.match(line, end) if inside else None
-            if tail:
-                anchor, end = tail.group(0), tail.end()
+            tail = (_WIKI_ANCHOR_RE if inside else _PATH_ANCHOR_RE).match(line, end)
+            if tail and len(tail.group(0).rstrip(".")) > 1:
+                anchor = tail.group(0) if inside else tail.group(0).rstrip(".")
+                end += len(anchor)
         new, dropped = _replacement(target, kind, stem, had_md or not inside, anchor)
         parts.append(line[pos:start])
         length += start - pos
@@ -243,27 +251,57 @@ def rewrite_links(text: str, id_map: dict) -> tuple:
     return "\n".join(kept), sorted(records, key=_record_key)
 
 
-def find_old_references(text: str, ids: set) -> list:
-    return [m.group(0) for m in _LINK_RE.finditer(text) if _ident(m) in ids]
-
-
 def _covered(pos: int, spans: list) -> bool:
     return any(start <= pos < end for start, end in spans)
 
 
-def _ignored_refs(text: str, ids: set, transcript: bool) -> list:
+def _net_hits(line: str, ids: set, spans: list) -> list:
+    """Snapshot-ID paths outside `spans`, as (start, end, text, into_deleted_file)."""
+    hits = []
+    for match in _NET_RE.finditer(line):
+        if (match.group("a") or match.group("b")) not in ids or _covered(match.start(), spans):
+            continue
+        tail = ""
+        if match.group("b") or match.group("slash"):
+            tail = _NET_TAIL_RE.match(line, match.end()).group(0).rstrip(".")
+        end = match.end() + len(tail)
+        into_deleted = tail.startswith("recording.") or tail in ("memos.md", "memos")
+        hits.append((match.start(), end, line[match.start():end], into_deleted))
+    return hits
+
+
+def find_old_references(text: str, ids: set) -> list:
+    found = []
+    for line in text.split("\n"):
+        links = [(m.start(), m.end(), m.group(0)) for m in _LINK_RE.finditer(line) if _ident(m) in ids]
+        hits = [h[:3] for h in _net_hits(line, ids, [link[:2] for link in links]) if not h[3]]
+        found += [ref[2] for ref in sorted(links + hits)]
+    return found
+
+
+def _ignored_refs(text: str, ids: set, transcript: bool, label: str = "", first_line: int = 1) -> list:
     found = []
     for index, line in enumerate(text.split("\n")):
-        spans = []
+        spans, known_spans = [], []
         for match in _LINK_RE.finditer(line):
             spans.append(match.span())
             known = _ident(match) in ids
+            if known:
+                known_spans.append(match.span())
             if transcript and known:
                 found.append((index, match.group(0), "transcript"))
             elif not transcript and not known:
                 found.append((index, match.group(0), "unknown-id"))
         if transcript:
             continue
+        for start, end, ref, into_deleted in _net_hits(line, ids, known_spans):
+            if not into_deleted:
+                raise Refusal(
+                    f"{label}: line {index + first_line}: {ref!r} names a legacy meeting "
+                    "in a form the migration can't rewrite"
+                )
+            found.append((index, ref, "dropped-file"))
+            spans.append((start, end))
         for match in _LOOSE_RE.finditer(line):
             if not _covered(match.start(), spans):
                 found.append((index, match.group(0), "unmatched"))
@@ -277,8 +315,8 @@ def _check_shortest_links(rel: str, text: str, first_line: int = 1) -> None:
     for index, line in enumerate(text.split("\n")):
         if _SHORTEST_RE.search(line):
             raise Refusal(
-                f"{rel}: line {index + first_line}: shortest-path [[summary-...]] or "
-                "[[transcript-...]] link would break after the move"
+                f"{rel}: line {index + first_line}: shortest-path or relative link to a "
+                "summary-/transcript- file would break after the move"
             )
 
 
@@ -311,6 +349,8 @@ def _read_metadata(path: Path, rel_dir: str) -> dict:
             parsed = None
         if not isinstance(parsed, dict):
             raise Refusal(f"{rel_dir}/_metadata.json: not a JSON object")
+        if legacy_read_metadata(path) != parsed:
+            raise Refusal(f"{rel_dir}/_metadata.json: the 2.18.2 reader can't read it (BOM or encoding?)")
     return legacy_read_metadata(path)
 
 
@@ -480,8 +520,9 @@ def _action_item_moves(meeting_id: str, old_body: str, new_body: str, items: dic
         if old_norm == new_norm:
             continue
         old_key = _ai.key_for(meeting_id, old_norm)
-        if old_key in items:
-            moves.append({"old_key": old_key, "new_key": _ai.key_for(meeting_id, new_norm)})
+        move = {"old_key": old_key, "new_key": _ai.key_for(meeting_id, new_norm)}
+        if old_key in items and move not in moves:
+            moves.append(move)
     return moves
 
 
@@ -526,12 +567,14 @@ def _git_dirty(vault: Path) -> set:
     try:
         top = subprocess.run(base + ["rev-parse", "--show-toplevel"], capture_output=True, text=True)
         if top.returncode != 0:
-            return set()
+            if "not a git repository" in top.stderr.lower():
+                return set()
+            raise Refusal(f"git rev-parse failed in {vault}: {top.stderr.strip()}")
         status = subprocess.run(
             base + ["status", "--porcelain", "-z", "--untracked-files=all"], capture_output=True
         )
-    except OSError:
-        return set()
+    except OSError as exc:
+        raise Refusal(f"can't run git to check for uncommitted changes: {exc}") from None
     if status.returncode != 0:
         raise Refusal(f"git status failed in {vault}: {status.stderr.decode('utf-8', 'replace').strip()}")
     root, resolved = Path(top.stdout.strip()).resolve(), vault.resolve()
@@ -588,7 +631,8 @@ def build_plan(vault: Path, state_dir: Path) -> tuple:
             body, records = rewrite_links(meeting.body, id_map)
             if records:
                 rewrites[summary_rel] = records
-            ignored += [_ignored_entry(summary_rel, *ref) for ref in _ignored_refs(meeting.body, ids, False)]
+            refs = _ignored_refs(meeting.body, ids, False, meeting.summary_source, meeting.body_line)
+            ignored += [_ignored_entry(summary_rel, *ref) for ref in refs]
             moves += _action_item_moves(meeting.id, meeting.body, body, action_items)
         front = meetings.render_frontmatter(meeting.fields)
         if find_old_references(front, ids):
@@ -617,7 +661,7 @@ def build_plan(vault: Path, state_dir: Path) -> tuple:
             ignored.append(_ignored_entry(rel, None, "", "undecodable"))
             continue
         _check_shortest_links(rel, text)
-        ignored += [_ignored_entry(rel, *ref) for ref in _ignored_refs(text, ids, False)]
+        ignored += [_ignored_entry(rel, *ref) for ref in _ignored_refs(text, ids, False, rel)]
         new_text, records = rewrite_links(text, id_map)
         if records:
             rewrites[rel] = records
