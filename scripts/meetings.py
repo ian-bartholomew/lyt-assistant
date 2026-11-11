@@ -13,18 +13,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-ID_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})-([a-z0-9][a-z0-9-]*)$")
-SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+ID_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})-([a-z0-9][a-z0-9-]*)\Z")
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*\Z")
 
 TRANSCRIPT_SUFFIX = ".transcript.md"
-_PLAIN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9./@+-]*$")
-_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_PLAIN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9./@+-]*\Z")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
 _YAML_WORDS = {"y", "n", "yes", "no", "true", "false", "on", "off", "null", "none"}
 _KEY_LINE_RE = re.compile(r"^([A-Za-z0-9_-]+):(?: (.*))?$")
 _NESTED_MAP_RE = re.compile(r"^\s+([A-Za-z0-9_-]+): (.*)$")
 _NESTED_ITEM_RE = re.compile(r"^\s*- (.*)$")
 _FRONTMATTER_RE = re.compile(r"\A---\n(?:(.*?)\n)??---[ \t]*(?:\n|\Z)", re.DOTALL)
-_LEGACY_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-[a-z0-9-]+$")
+_LEGACY_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-[a-z0-9-]+\Z")
 _PLAIN_BAD_START = ">|&*!{['\"%@`"
 _PLAIN_BAD_PREFIXES = ("- ", "? ")
 

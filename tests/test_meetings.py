@@ -85,6 +85,17 @@ class MeetingsLayoutTest(unittest.TestCase):
         ok = m.meeting_from_path(self.root, self.root / "2026/11/09/x.md")
         self.assertEqual((ok.id, ok.slug, ok.transcript), ("2026-11-09-x", "x", None))
 
+    def test_validators_reject_a_trailing_newline(self):
+        self.assertIsNone(m.SLUG_RE.match("standup\n"))
+        self.assertIsNone(m.ID_RE.match("2026-11-09-standup\n"))
+        self.assertIsNone(m._LEGACY_DIR_RE.match("2026-11-09-standup\n"))
+        self.assertEqual(m.render_value("zoom\n"), '"zoom\\n"')
+        self.assertEqual(m.render_value("2026-11-09\n"), '"2026-11-09\\n"')
+        with self.assertRaises(ValueError):
+            m.write_meeting(self.root, "2026-11-09", "standup\n", {}, "x", None)
+        with self.assertRaises(ValueError):
+            m.write_meeting(self.root, "2026-11-09\n", "standup", {}, "x", None)
+
     def test_render_value_round_trips(self):
         for v in ["pitbull-planning", "2026-11-06", "https://docs.zoom.us/doc/x", "45m 2s",
                   "123", "true", "null", "", 89019896228, None, ["Ian B", "Kareem S"],
