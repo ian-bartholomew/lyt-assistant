@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -714,6 +715,48 @@ class CliTest(unittest.TestCase):
         reasons = mm.default_process_check((comm, args))
         self.assertEqual(len(reasons), 6)
         self.assertFalse(any(f"(pid {os.getpid()})" in r for r in reasons))
+
+    def test_process_check_fails_closed(self):
+        def runner(result):
+            def run(cmd, **kw):
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            return run
+        done = subprocess.CompletedProcess
+        cases = [
+            FileNotFoundError("ps"),
+            PermissionError("denied"),
+            done([], 1, stdout="  1 x\n", stderr="boom"),
+            done([], 0, stdout="", stderr=""),
+        ]
+        for case in cases:
+            reasons = mm.default_process_check(run=runner(case))
+            self.assertEqual(len(reasons), 1, case)
+            self.assertIn("could not list processes", reasons[0])
+
+    def test_process_check_uses_runner_output(self):
+        def run(cmd, **kw):
+            text = "  7 /usr/bin/python3\n" if "comm=" in cmd[-1] else "  7 python3 compile.py\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=text, stderr="")
+        self.assertEqual(mm.default_process_check(run=run), ["python3 (pid 7)"])
+
+    def test_unwritable_log_dir_refuses_cleanly(self):
+        blocker = self.root / "blocker"
+        blocker.write_text("x")
+        self.log = blocker / "logs"
+        self.assertEqual(self.run_cli(), 1)
+        self.assertIn("refused:", self.out.getvalue())
+
+    def test_rehearsal_expands_tilde_in_config(self):
+        home = self.root / "home"
+        cfg = home / ".local" / "share" / "lyt-assistant"
+        cfg.mkdir(parents=True)
+        real = home / "realvault"
+        real.mkdir()
+        (cfg / "vault-config.json").write_text(json.dumps({"vault_dir": "~/realvault"}))
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            self.assertEqual(self.run_cli(["--rehearsal"], vault=real), 1)
 
     def test_process_check_clean(self):
         self.assertEqual(mm.default_process_check(("  7 /usr/bin/python3\n", "  7 python3 foo.py\n")), [])

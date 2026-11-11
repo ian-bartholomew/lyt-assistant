@@ -737,12 +737,20 @@ def _ps_table(output: str) -> dict:
     return table
 
 
-def default_process_check(ps_output: Optional[tuple] = None) -> list:
+def _run_ps(run, column: str) -> str:
+    result = run(["ps", "-axww", "-o", f"pid=,{column}="], capture_output=True, text=True)
+    if result.returncode != 0 or not result.stdout.strip():
+        detail = (result.stderr or "").strip() or f"exit {result.returncode}"
+        raise OSError(f"ps {column}: {detail}")
+    return result.stdout
+
+
+def default_process_check(ps_output: Optional[tuple] = None, run=subprocess.run) -> list:
     if ps_output is None:
-        ps_output = tuple(
-            subprocess.run(["ps", "-axww", "-o", f"pid=,{col}="], capture_output=True, text=True).stdout
-            for col in ("comm", "args")
-        )
+        try:
+            ps_output = (_run_ps(run, "comm"), _run_ps(run, "args"))
+        except OSError as error:
+            return [f"could not list processes: {error}"]
     comms, args = _ps_table(ps_output[0]), _ps_table(ps_output[1])
     own = os.getpid()
     reasons = []
@@ -783,7 +791,7 @@ def _real_vault() -> Path:
     home = Path.home()
     config = home / ".local" / "share" / "lyt-assistant" / "vault-config.json"
     try:
-        configured = json.loads(config.read_text()).get("vault_dir")
+        configured = os.path.expanduser(json.loads(config.read_text()).get("vault_dir") or "")
     except (OSError, ValueError, AttributeError):
         configured = None
     return Path(configured if configured else home / "Documents" / "Work").resolve()
@@ -860,9 +868,13 @@ def run_cli(argv: list, *, environ: dict, process_check) -> int:
         return 1
 
     _print_report(plan)
-    log_dir.mkdir(parents=True, exist_ok=True)
-    (log_dir / "plan.json").write_text(plan_json(plan), encoding="utf-8")
-    stamp = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
-    with open(log_dir / "migration.log", "a", encoding="utf-8") as log:
-        log.write(f"{stamp} dry-run counts={json.dumps(plan['counts'], sort_keys=True)}\n")
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "plan.json").write_text(plan_json(plan), encoding="utf-8")
+        stamp = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+        with open(log_dir / "migration.log", "a", encoding="utf-8") as log:
+            log.write(f"{stamp} dry-run counts={json.dumps(plan['counts'], sort_keys=True)}\n")
+    except OSError as error:
+        print(f"refused: could not write the log dir: {error}", file=sys.stderr)
+        return 1
     return 0
