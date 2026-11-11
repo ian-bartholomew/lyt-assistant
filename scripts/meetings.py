@@ -279,10 +279,8 @@ def _choose_summary_path(meetings_dir: Path, date: str, slug: str, fields: dict)
     uuid = _uuid_key(fields.get("meeting_uuid"))
     base = summary_path_for(meetings_dir, date, slug)
     suffixed = None
-    if uuid:
-        suffixed_slug = f"{slug}-{uuid.replace('-', '')[:8]}"
-        if not SLUG_RE.match(suffixed_slug):
-            raise ValueError(f"invalid suffixed slug: {suffixed_slug!r}")
+    suffixed_slug = f"{slug}-{uuid.replace('-', '')[:8]}" if uuid else ""
+    if uuid and SLUG_RE.match(suffixed_slug):
         suffixed = summary_path_for(meetings_dir, date, suffixed_slug)
     for candidate in (base, suffixed):
         if candidate is not None and candidate.exists() and uuid and _summary_uuid(candidate) == uuid:
@@ -290,7 +288,7 @@ def _choose_summary_path(meetings_dir: Path, date: str, slug: str, fields: dict)
     if not base.exists():
         return base
     if suffixed is None:
-        raise CollisionExhaustedError(f"{base} exists and there is no meeting_uuid to suffix with")
+        raise CollisionExhaustedError(f"{base} exists and meeting_uuid gives no usable suffix")
     if suffixed.exists():
         raise CollisionExhaustedError(f"{base} and {suffixed} both exist for other meetings")
     return suffixed
@@ -304,6 +302,8 @@ def write_meeting(
     summary_body: Optional[str],
     transcript: Optional[str],
 ) -> Path:
+    if not _DATE_RE.match(date):
+        raise ValueError(f"invalid date: {date!r}")
     datetime.date.fromisoformat(date)
     if not SLUG_RE.match(slug):
         raise ValueError(f"invalid slug: {slug!r}")
@@ -327,12 +327,11 @@ def write_meeting(
             os.replace(summary_tmp, summary)
         except BaseException:
             if placed is not None:
-                placed.unlink()
+                placed.unlink(missing_ok=True)
             raise
         finally:
             for tmp in temps:
-                if tmp.exists():
-                    tmp.unlink()
+                tmp.unlink(missing_ok=True)
     return summary
 
 

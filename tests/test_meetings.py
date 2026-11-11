@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -199,6 +200,15 @@ class WriteMeetingTest(unittest.TestCase):
             except Exception as exc:
                 errors.append(exc)
 
+        real_temp = m._write_temp
+
+        def slow_temp(directory, text):
+            time.sleep(0.3)
+            return real_temp(directory, text)
+
+        patcher = mock.patch.object(m, "_write_temp", slow_temp)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         threads = [
             threading.Thread(target=work, args=("AAAAAAAA-0000", "a")),
             threading.Thread(target=work, args=("BBBBBBBB-1111", "b")),
@@ -216,6 +226,15 @@ class WriteMeetingTest(unittest.TestCase):
             text = "a" if uuid.startswith("A") else "b"
             self.assertEqual(m.transcript_path_for(path).read_text(), "T-" + text + "\n")
         self.assertEqual(len(list((root / "2026/11/09").glob("*.md"))), 4)
+
+    def test_write_meeting_unsluggable_uuid_ok_without_collision(self):
+        p = m.write_meeting(self.root, "2026-11-09", "standup", {"meeting_uuid": "ab+/cd=="}, "a\n", None)
+        self.assertEqual(p, self.root / "2026/11/09/standup.md")
+
+    def test_write_meeting_unsluggable_uuid_collision_exhausted(self):
+        m.write_meeting(self.root, "2026-11-09", "standup", {"meeting_uuid": "AAAAAAAA-0000"}, "a\n", None)
+        with self.assertRaises(m.CollisionExhaustedError):
+            m.write_meeting(self.root, "2026-11-09", "standup", {"meeting_uuid": "ab+/cd=="}, "b\n", None)
 
     def test_write_meeting_retry_after_suffix_is_skip(self):
         root = self.root
@@ -267,8 +286,9 @@ class WriteMeetingTest(unittest.TestCase):
         for slug in ["", "Caf\u00e9-sync", "-lead", "a/b"]:
             with self.assertRaises(ValueError):
                 m.write_meeting(root, "2026-11-09", slug, {}, "x", None)
-        with self.assertRaises(ValueError):
-            m.write_meeting(root, "2026-13-40", "ok", {}, "x", None)
+        for date in ["2026-13-40", "2026-W45-1", "20261109"]:
+            with self.assertRaises(ValueError):
+                m.write_meeting(root, date, "ok", {}, "x", None)
         self.assertEqual(list(root.rglob("*")), [])
 
     def test_find_meeting_by_uuid_is_case_insensitive(self):
