@@ -658,6 +658,15 @@ class CliTest(unittest.TestCase):
             self.assertEqual(self.run_cli(**case), 1, case)
         self.assertFalse(self.log.exists())
 
+    def test_symlinked_vault_or_state_refuses(self):
+        vault_link, state_link = self.root / "vault-link", self.root / "state-link"
+        vault_link.symlink_to(self.vault)
+        state_link.symlink_to(self.state)
+        self.assertEqual(self.run_cli(vault=vault_link), 1)
+        self.assertIn("symlink", self.out.getvalue())
+        self.assertEqual(self.run_cli(state=state_link), 1)
+        self.assertFalse(self.log.exists())
+
     def test_log_dir_inside_vault_or_state_refuses(self):
         for target in (self.vault, self.state):
             self.log = target / "logs"
@@ -949,6 +958,15 @@ class ApplyTest(unittest.TestCase):
             self.assertEqual(self.apply(), 1)
         self.assert_aborted(before)
         self.assertIn("clone-vault", self.out.getvalue())
+
+    def test_clone_that_is_a_symlink_aborts(self):
+        self.dry_run()
+        before = self.snapshot()
+        with mock.patch.object(mm, "_CP", ("ln", "-s")):
+            self.assertEqual(self.apply(), 1)
+        self.assert_aborted(before)
+        self.assertIn("not a separate copy", self.out.getvalue())
+        self.assertFalse(os.path.lexists(self.clone(self.vault)))
 
     def test_verify_catches_a_bad_rewrite(self):
         original = mm.rewrite_links

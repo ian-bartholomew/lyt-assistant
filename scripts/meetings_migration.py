@@ -914,6 +914,9 @@ def _clone(source: Path, dest: Path) -> None:
     result = subprocess.run([*_CP, str(source), str(dest)], capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(f"cp exited {result.returncode}: {(result.stderr or '').strip()}")
+    src, made = os.stat(source), os.lstat(dest)
+    if not stat.S_ISDIR(made.st_mode) or (made.st_dev, made.st_ino) == (src.st_dev, src.st_ino):
+        raise RuntimeError(f"{dest} is not a separate copy of {source}")
 
 
 def _sync_off(clone: Path) -> None:
@@ -1170,7 +1173,9 @@ def _run_apply(vault, state_dir, log_dir, rehearsal, process_check, ts, fail_at)
         notes = []
         for path in reversed(created):
             try:
-                if os.path.lexists(path):
+                if os.path.islink(path):
+                    os.unlink(path)
+                elif os.path.lexists(path):
                     shutil.rmtree(path)
             except OSError as cleanup_error:
                 notes.append(f"could not remove the partial clone {path}: {cleanup_error}")
@@ -1208,6 +1213,8 @@ def _valid_dir(label: str, value: str) -> Path:
     path = Path(value)
     if not path.is_absolute():
         raise Refusal(f"{label} must be an absolute path: {value}")
+    if path.is_symlink():
+        raise Refusal(f"{label} is a symlink; pass the real directory: {value}")
     if not path.is_dir():
         raise Refusal(f"{label} is not an existing directory: {value}")
     return path
