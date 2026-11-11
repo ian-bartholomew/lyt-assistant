@@ -1,8 +1,14 @@
 """Meeting layout and frontmatter helpers. Stdlib only; never import config.py."""
 
+import argparse
+import datetime
+import fcntl
 import hashlib
 import json
+import os
 import re
+import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -232,3 +238,181 @@ def is_stub(summary: Path) -> bool:
 
 def summary_hash(summary: Path) -> str:
     return hashlib.sha256(summary.read_bytes()).hexdigest()[:16]
+
+
+class MeetingExistsError(FileExistsError):
+    pass
+
+
+class CollisionExhaustedError(MeetingExistsError):
+    pass
+
+
+LOCK_NAME = ".write.lock"
+
+
+def _uuid_key(value) -> str:
+    return str(value or "").strip().lower()
+
+
+def _summary_uuid(summary: Path) -> str:
+    try:
+        return _uuid_key(parse_frontmatter(summary.read_text(encoding="utf-8")).get("meeting_uuid"))
+    except OSError:
+        return ""
+
+
+def _write_temp(directory: Path, text: str) -> Path:
+    fd, name = tempfile.mkstemp(dir=str(directory), prefix=".tmp-", suffix=".part")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        Path(name).unlink()
+        raise
+    return Path(name)
+
+
+def _choose_summary_path(meetings_dir: Path, date: str, slug: str, fields: dict) -> Path:
+    uuid = _uuid_key(fields.get("meeting_uuid"))
+    base = summary_path_for(meetings_dir, date, slug)
+    suffixed = None
+    if uuid:
+        suffixed_slug = f"{slug}-{uuid.replace('-', '')[:8]}"
+        if not SLUG_RE.match(suffixed_slug):
+            raise ValueError(f"invalid suffixed slug: {suffixed_slug!r}")
+        suffixed = summary_path_for(meetings_dir, date, suffixed_slug)
+    for candidate in (base, suffixed):
+        if candidate is not None and candidate.exists() and uuid and _summary_uuid(candidate) == uuid:
+            raise MeetingExistsError(f"meeting {uuid} already ingested at {candidate}")
+    if not base.exists():
+        return base
+    if suffixed is None:
+        raise CollisionExhaustedError(f"{base} exists and there is no meeting_uuid to suffix with")
+    if suffixed.exists():
+        raise CollisionExhaustedError(f"{base} and {suffixed} both exist for other meetings")
+    return suffixed
+
+
+def write_meeting(
+    meetings_dir: Path,
+    date: str,
+    slug: str,
+    fields: dict,
+    summary_body: Optional[str],
+    transcript: Optional[str],
+) -> Path:
+    datetime.date.fromisoformat(date)
+    if not SLUG_RE.match(slug):
+        raise ValueError(f"invalid slug: {slug!r}")
+    meetings_dir = Path(meetings_dir)
+    meetings_dir.mkdir(parents=True, exist_ok=True)
+    with open(meetings_dir / LOCK_NAME, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        summary = _choose_summary_path(meetings_dir, date, slug, fields)
+        summary.parent.mkdir(parents=True, exist_ok=True)
+        temps = []
+        placed = None
+        try:
+            summary_tmp = _write_temp(summary.parent, render_frontmatter(fields) + (summary_body or ""))
+            temps.append(summary_tmp)
+            if transcript is not None:
+                transcript_tmp = _write_temp(summary.parent, transcript)
+                temps.append(transcript_tmp)
+                target = transcript_path_for(summary)
+                os.replace(transcript_tmp, target)
+                placed = target
+            os.replace(summary_tmp, summary)
+        except BaseException:
+            if placed is not None:
+                placed.unlink()
+            raise
+        finally:
+            for tmp in temps:
+                if tmp.exists():
+                    tmp.unlink()
+    return summary
+
+
+def find_meeting_by_uuid(meetings_dir: Path, uuid: str) -> Optional[Path]:
+    wanted = _uuid_key(uuid)
+    if not wanted:
+        return None
+    for meeting in list_meetings(Path(meetings_dir)):
+        if _summary_uuid(meeting.summary) == wanted:
+            return meeting.summary
+    return None
+
+
+def _read_optional(path: Optional[str]) -> Optional[str]:
+    if path is None:
+        return None
+    with open(path, encoding="utf-8", newline="") as handle:
+        return handle.read()
+
+
+def _cmd_write(args) -> int:
+    from migration_lock import exit_if_locked
+
+    state_dir = Path(os.environ.get("LYT_STATE_DIR") or "~/.local/share/lyt-assistant").expanduser()
+    exit_if_locked(state_dir, "meetings.py")
+    try:
+        with open(args.meta_file, encoding="utf-8") as handle:
+            fields = json.load(handle)
+        if not isinstance(fields, dict) or not str(fields.get("meeting_uuid") or "").strip():
+            raise ValueError("meta file must be a JSON object with meeting_uuid")
+        path = write_meeting(
+            Path(args.vault) / "meetings",
+            args.date,
+            args.slug,
+            fields,
+            _read_optional(args.summary_file),
+            _read_optional(args.transcript_file),
+        )
+    except CollisionExhaustedError as exc:
+        print(f"meetings.py: {exc}", file=sys.stderr)
+        return 4
+    except MeetingExistsError as exc:
+        print(f"meetings.py: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"meetings.py: {exc}", file=sys.stderr)
+        return 1
+    print(path)
+    return 0
+
+
+def _cmd_find_uuid(args) -> int:
+    try:
+        found = find_meeting_by_uuid(Path(args.vault) / "meetings", args.uuid)
+    except Exception as exc:
+        print(f"meetings.py: {exc}", file=sys.stderr)
+        return 1
+    if found is not None:
+        print(found)
+    return 0
+
+
+def main(argv: Optional[list] = None) -> int:
+    parser = argparse.ArgumentParser(prog="meetings.py")
+    sub = parser.add_subparsers(dest="command", required=True)
+    write = sub.add_parser("write")
+    write.add_argument("--vault", required=True)
+    write.add_argument("--date", required=True)
+    write.add_argument("--slug", required=True)
+    write.add_argument("--meta-file", required=True)
+    write.add_argument("--summary-file")
+    write.add_argument("--transcript-file")
+    write.set_defaults(func=_cmd_write)
+    find = sub.add_parser("find-uuid")
+    find.add_argument("--vault", required=True)
+    find.add_argument("uuid")
+    find.set_defaults(func=_cmd_find_uuid)
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
