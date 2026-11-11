@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from config import COMPILER_DIR, DAILY_DIR, STATE_DIR, FLUSH_LOG
+from migration_lock import lock_path, lock_status
 
 STATE_FILE = STATE_DIR / "last-flush.json"
 LOG_FILE = FLUSH_LOG
@@ -199,6 +200,18 @@ def main():
     session_id = sys.argv[2]
 
     logging.info("flush.py started for session %s, context: %s", session_id, context_file)
+
+    lock_state = lock_status(STATE_DIR)
+    if lock_state == "live":
+        logging.info(
+            "Migration lock present at %s; keeping context file %s", lock_path(STATE_DIR), context_file
+        )
+        return
+    if lock_state == "stale":
+        logging.error(
+            "Stale migration lock at %s; keeping context file %s", lock_path(STATE_DIR), context_file
+        )
+        return
 
     if not context_file.exists():
         logging.error("Context file not found: %s", context_file)

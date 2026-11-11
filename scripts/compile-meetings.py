@@ -29,6 +29,8 @@ from config import (
     now_iso,
     today_iso,
 )
+from config import STATE_DIR
+from migration_lock import exit_if_locked
 from utils import (
     list_meeting_dirs,
     list_meeting_summaries,
@@ -316,6 +318,7 @@ async def compile_meeting(meeting_dir: Path, state: dict) -> float:
 
 
 def main():
+    exit_if_locked(STATE_DIR, "compile-meetings.py")
     parser = argparse.ArgumentParser(
         description="Compile meeting summaries into knowledge articles"
     )

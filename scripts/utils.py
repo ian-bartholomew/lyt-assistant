@@ -5,6 +5,7 @@ import json
 import re
 from pathlib import Path
 
+from migration_lock import MigrationLockedError, lock_path, lock_status
 from config import (
     ARTICLE_SUBDIRS,
     CLIPPINGS_DIR,
@@ -16,6 +17,7 @@ from config import (
     INDEXES_DIR,
     LOG_FILE,
     MEETINGS_DIR,
+    STATE_DIR,
     STATE_FILE,
     SUPPORT_LEARNINGS_DIR,
     WIKI_DIR,
@@ -33,7 +35,12 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    """Save state to state.json."""
+    """Save state to state.json. Refuses while the meetings migration lock is present."""
+    status = lock_status(STATE_DIR)
+    if status != "none":
+        raise MigrationLockedError(
+            f"meetings migration lock present at {lock_path(STATE_DIR)} ({status})"
+        )
     STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
 
