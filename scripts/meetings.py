@@ -87,13 +87,17 @@ def find_legacy_dirs(meetings_dir: Path) -> list[Path]:
     return sorted(p for p in meetings_dir.iterdir() if p.is_dir() and _LEGACY_DIR_RE.match(p.name))
 
 
-def list_meetings(meetings_dir: Path, since: Optional[str] = None) -> list[Meeting]:
+def _raise_if_legacy(meetings_dir: Path) -> None:
     legacy = find_legacy_dirs(meetings_dir)
     if legacy:
         raise LegacyLayoutError(
             f"Legacy meeting folder found: {legacy[0]}. "
             "Run the meetings migration (scripts/migrate-meetings-layout.py)."
         )
+
+
+def list_meetings(meetings_dir: Path, since: Optional[str] = None) -> list[Meeting]:
+    _raise_if_legacy(meetings_dir)
     if not meetings_dir.is_dir():
         return []
     found = []
@@ -311,6 +315,7 @@ def write_meeting(
     meetings_dir.mkdir(parents=True, exist_ok=True)
     with open(meetings_dir / LOCK_NAME, "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        _raise_if_legacy(meetings_dir)
         summary = _choose_summary_path(meetings_dir, date, slug, fields)
         summary.parent.mkdir(parents=True, exist_ok=True)
         temps = []

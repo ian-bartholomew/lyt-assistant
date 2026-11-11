@@ -277,6 +277,13 @@ class WriteMeetingTest(unittest.TestCase):
         self.assertEqual(p, day / "standup.md")
         self.assertEqual((day / "standup.transcript.md").read_text(), "new\n")
 
+    def test_write_meeting_refuses_legacy_layout(self):
+        legacy = self.root / "2026-11-08-old-meeting"
+        legacy.mkdir()
+        with self.assertRaises(m.LegacyLayoutError):
+            m.write_meeting(self.root, "2026-11-09", "standup", {"meeting_uuid": "A"}, "a\n", "t\n")
+        self.assertFalse((self.root / "2026").exists())
+
     def test_write_meeting_stub_has_only_frontmatter(self):
         p = m.write_meeting(self.root, "2026-11-09", "solo", {"date": "2026-11-09"}, None, "T\n")
         self.assertTrue(m.is_stub(p))
@@ -357,6 +364,14 @@ class MeetingsCliTest(unittest.TestCase):
         r = self.write("AAAAAAAA-0000")
         self.assertEqual(r.returncode, 3)
         self.assertFalse((self.vault / "meetings").exists())
+
+    def test_cli_write_on_legacy_vault_fails(self):
+        (self.vault / "meetings/2026-11-08-old-meeting").mkdir(parents=True)
+        r = self.write("AAAAAAAA-0000")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Legacy meeting folder found", r.stderr)
+        self.assertIn("migration", r.stderr)
+        self.assertFalse((self.vault / "meetings/2026").exists())
 
     def test_cli_find_uuid_on_legacy_vault_fails(self):
         (self.vault / "meetings/2026-11-09-old-meeting").mkdir(parents=True)

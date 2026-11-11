@@ -90,6 +90,8 @@ python3 "${CLAUDE_SKILL_DIR}/../../scripts/meetings.py" find-uuid --vault /Users
 
 (`${CLAUDE_SKILL_DIR}` expands to this skill's directory; if it reaches you unexpanded, use the base directory announced when the skill loaded.)
 
+If `find-uuid` exits non-zero, **stop the whole run** and report its stderr. Don't ingest anything: a failed lookup can't tell you which meetings are new.
+
 Non-empty output (a summary path) means the meeting is already ingested: skip it.
 
 Secondary check, only for meetings ingested before UUIDs existed: skip if `meetings/YYYY/MM/DD/<slug>.md` exists **and** has no `meeting_uuid` in its frontmatter. If it has a different UUID, it's a different meeting and goes ahead (the writer adds the suffix).
