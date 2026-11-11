@@ -1052,12 +1052,9 @@ def _verify(vault: Path, state_dir: Path, plan: dict, outputs: dict) -> None:
         for record in records:
             if "new" in record and not (vault / _link_target(record["new"])).is_file():
                 raise VerifyError(f"{rel}: line {record['line'] + 1}: {record['new']!r} doesn't exist")
-    allowed = {
-        (i["file"], i["text"]) for i in plan["ignored"] if i["reason"] in ("unknown-id", "dropped-file")
-    }
     for rel in sorted(summaries | others):
         text = (vault / rel).read_bytes().decode("utf-8")
-        left = [ref for ref in find_old_references(text, ids) if (rel, ref) not in allowed]
+        left = find_old_references(text, ids)
         if left:
             raise VerifyError(f"{rel}: old meeting references remain: {left}")
     state, _ = _read_json(state_dir / "state.json", "state.json")
@@ -1157,8 +1154,7 @@ def _run_apply(vault, state_dir, log_dir, rehearsal, process_check, ts, fail_at)
 
         step = "sync-off"
         _log(log_dir, f"step={step}")
-        for _, dest in clones.values():
-            _sync_off(dest)
+        _sync_off(clones["clone-vault"][1])
 
         step = "write"
         _log(log_dir, f"step={step}")

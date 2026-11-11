@@ -1102,13 +1102,12 @@ class ApplyTest(unittest.TestCase):
         self.assertIs(clone_plugins["file-explorer"], True)
         self.assertEqual((self.vault / ".obsidian" / "core-plugins.json").read_text(), CORE_PLUGINS)
 
-    def test_state_clone_sync_off_when_present(self):
+    def test_state_clone_is_left_alone(self):
         (self.state / ".obsidian").mkdir()
         (self.state / ".obsidian" / "core-plugins.json").write_text(CORE_PLUGINS)
         self.dry_run()
         self.assertEqual(self.apply(), 0, self.out.getvalue())
-        clone_plugins = json.loads((self.clone(self.state) / ".obsidian" / "core-plugins.json").read_text())
-        self.assertIs(clone_plugins["sync"], False)
+        self.assertEqual((self.clone(self.state) / ".obsidian" / "core-plugins.json").read_text(), CORE_PLUGINS)
 
     def test_success_logs_restore_commands(self):
         self.dry_run()
