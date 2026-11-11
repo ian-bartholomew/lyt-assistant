@@ -364,7 +364,8 @@ def _read_optional(path: Optional[str]) -> Optional[str]:
 def _cmd_write(args) -> int:
     from migration_lock import exit_if_locked
 
-    state_dir = Path(os.environ.get("LYT_STATE_DIR") or "~/.local/share/lyt-assistant").expanduser()
+    env_state = os.environ.get("LYT_STATE_DIR", "").strip()
+    state_dir = Path(env_state or "~/.local/share/lyt-assistant").expanduser().resolve()
     exit_if_locked(state_dir, "meetings.py")
     try:
         with open(args.meta_file, encoding="utf-8") as handle:

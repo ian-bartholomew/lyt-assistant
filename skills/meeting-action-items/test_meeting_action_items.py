@@ -592,6 +592,22 @@ def test_apply_exits_3_when_locked():
         assert state_file.read_bytes() == before
 
 
+def test_apply_lock_check_expands_state_dir_like_config():
+    import os
+    with tempfile.TemporaryDirectory() as td_dir:
+        vault = _vault_copy(td_dir)
+        state_dir = Path(td_dir) / "st"
+        state_dir.mkdir()
+        (state_dir / "migration.lock").write_text("not-a-pid")
+        env = {**os.environ, "HOME": td_dir, "LYT_STATE_DIR": " ~/st \n"}
+        out = subprocess.run(
+            [sys.executable, str(HERE / "meeting_action_items.py"),
+             "--vault", str(vault), "apply", "--dry-run"],
+            input=json.dumps({"auto_checked": [], "decisions": []}),
+            capture_output=True, text=True, env=env)
+        assert out.returncode == 3, out.stderr
+
+
 def test_apply_legacy_folder_exits_2_and_keeps_last_run():
     with tempfile.TemporaryDirectory() as td_dir:
         vault = _vault_copy(td_dir)

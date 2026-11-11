@@ -406,8 +406,9 @@ def cmd_apply(args) -> int:
         print(f"Legacy meeting folder found: {legacy[0]}. Run the meetings "
               "migration first.", file=sys.stderr)
         return 2
-    state_dir = Path(os.environ.get("LYT_STATE_DIR")
-                     or Path.home() / ".local" / "share" / "lyt-assistant")
+    env_state = os.environ.get("LYT_STATE_DIR", "").strip()
+    state_dir = (Path(env_state).expanduser().resolve() if env_state
+                 else Path.home() / ".local" / "share" / "lyt-assistant")
     if migration_lock.lock_status(state_dir) != "none":
         print(f"Meetings migration lock present at "
               f"{migration_lock.lock_path(state_dir)}; not running.",

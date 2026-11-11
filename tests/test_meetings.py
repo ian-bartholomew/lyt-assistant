@@ -394,6 +394,17 @@ class MeetingsCliTest(unittest.TestCase):
         self.assertIn("migration", r.stderr)
         self.assertFalse((self.vault / "meetings/2026").exists())
 
+    def test_cli_write_lock_check_expands_state_dir_like_config(self):
+        (self.state / "migration.lock").write_text(str(os.getpid()), encoding="ascii")
+        meta = self.meta("meta.json", {"meeting_uuid": "A", "date": "2026-11-09"})
+        env = dict(os.environ, HOME=str(self.tmp), LYT_STATE_DIR=" ~/state \n")
+        r = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "meetings.py"), "write", "--vault", str(self.vault),
+             "--date", "2026-11-09", "--slug", "standup", "--meta-file", meta],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        self.assertEqual(r.returncode, 3, r.stderr)
+
     def test_cli_find_uuid_on_legacy_vault_fails(self):
         (self.vault / "meetings/2026-11-09-old-meeting").mkdir(parents=True)
         r = self.run_cli("find-uuid", "--vault", str(self.vault), "x")
