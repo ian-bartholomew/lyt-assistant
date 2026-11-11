@@ -16,7 +16,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
-from pathlib import Path
 
 from config import (
     AGENTS_FILE,
@@ -31,9 +30,9 @@ from config import (
 )
 from config import STATE_DIR
 from migration_lock import exit_if_locked
+from meetings import LegacyLayoutError, Meeting, is_stub
 from utils import (
-    list_meeting_dirs,
-    list_meeting_summaries,
+    list_meetings,
     list_wiki_articles,
     load_state,
     meeting_hash,
@@ -50,14 +49,14 @@ def _build_meeting_prompt(
     schema: str,
     wiki_index: str,
     existing_articles_context: str,
-    meeting_dir: Path,
+    meeting: Meeting,
     summaries_content: str,
     metadata: dict,
 ) -> str:
     """Build the compilation prompt for meeting summaries."""
     date_today = today_iso()
-    meeting_name = metadata.get("meeting_name", meeting_dir.name)
-    meeting_date = metadata.get("date", meeting_dir.name[:10])
+    meeting_name = metadata.get("meeting_name", meeting.slug)
+    meeting_date = metadata.get("date", meeting.date)
     num_speakers = metadata.get("num_speakers", "unknown")
 
     # Read domain indexes for extra context
@@ -70,11 +69,8 @@ def _build_meeting_prompt(
         if parts:
             domain_index_context = "\n\n".join(parts)
 
-    # Build relative paths for compiled_from references
-    summary_files = list_meeting_summaries(meeting_dir)
-    compiled_from_lines = "\n".join(
-        f'  - "meetings/{meeting_dir.name}/{s.name}"' for s in summary_files
-    )
+    summary_rel = meeting.summary.relative_to(MEETINGS_DIR.parent).as_posix()
+    compiled_from_lines = f'  - "{summary_rel}"'
 
     return f"""You are a knowledge compiler for an Obsidian vault. Your job is to read meeting
 summaries and extract durable knowledge into structured wiki articles.
@@ -100,7 +96,7 @@ summaries and extract durable knowledge into structured wiki articles.
 **Meeting:** {meeting_name}
 **Date:** {meeting_date}
 **Speakers:** {num_speakers}
-**Source directory:** meetings/{meeting_dir.name}/
+**Source file:** {summary_rel}
 
 {summaries_content}
 
@@ -192,7 +188,7 @@ Use bare `[[kebab-case-slug]]` wikilinks — NO path prefixes. Examples:
 7. **Append to wiki/_log.md** — Add a timestamped entry:
    ```
    ## [{date_today}] meeting-compile | Article Title
-   - Source: meetings/{meeting_dir.name}/summary-*.md
+   - Source: {summary_rel}
    - Created: [[slug-a]], [[slug-b]]
    - Updated: [[slug-c]] (if any)
    ```
@@ -230,7 +226,7 @@ If the Obsidian CLI is not available, fall back to Write/Edit.
 # ── Compilation ──────────────────────────────────────────────────────
 
 
-async def compile_meeting(meeting_dir: Path, state: dict) -> float:
+async def compile_meeting(meeting: Meeting, state: dict) -> float:
     """Compile a single meeting's summaries into knowledge articles.
 
     Returns the API cost of the compilation.
@@ -243,19 +239,14 @@ async def compile_meeting(meeting_dir: Path, state: dict) -> float:
         query,
     )
 
-    # Read all summary files
-    summaries = list_meeting_summaries(meeting_dir)
-    if not summaries:
-        print(f"  Skipped: no summary files")
+    if is_stub(meeting.summary):
+        print("  Skipped: no summary")
         return 0.0
 
-    summaries_content_parts = []
-    for s in summaries:
-        content = s.read_text(encoding="utf-8")
-        summaries_content_parts.append(f"### {s.name}\n\n{content}")
-    summaries_content = "\n\n---\n\n".join(summaries_content_parts)
+    content = meeting.summary.read_text(encoding="utf-8")
+    summaries_content = f"### {meeting.summary.name}\n\n{content}"
 
-    metadata = read_meeting_metadata(meeting_dir)
+    metadata = read_meeting_metadata(meeting)
     schema = AGENTS_FILE.read_text(encoding="utf-8")
     wiki_index = read_wiki_index()
 
@@ -276,7 +267,7 @@ async def compile_meeting(meeting_dir: Path, state: dict) -> float:
         schema=schema,
         wiki_index=wiki_index,
         existing_articles_context=existing_articles_context,
-        meeting_dir=meeting_dir,
+        meeting=meeting,
         summaries_content=summaries_content,
         metadata=metadata,
     )
@@ -306,8 +297,8 @@ async def compile_meeting(meeting_dir: Path, state: dict) -> float:
         return 0.0
 
     # Update state
-    state.setdefault("meetings_ingested", {})[meeting_dir.name] = {
-        "hash": meeting_hash(meeting_dir),
+    state.setdefault("meetings_ingested", {})[meeting.id] = {
+        "hash": meeting_hash(meeting),
         "compiled_at": now_iso(),
         "cost_usd": cost,
     }
@@ -323,53 +314,54 @@ def main():
         description="Compile meeting summaries into knowledge articles"
     )
     parser.add_argument("--all", action="store_true", help="Force recompile all meetings")
-    parser.add_argument("--meeting", type=str, help="Compile a specific meeting directory")
+    parser.add_argument("--meeting", type=str, help="Compile a specific meeting by id (YYYY-MM-DD-slug)")
     parser.add_argument("--dry-run", action="store_true", help="Show what would be compiled")
     args = parser.parse_args()
 
     state = load_state()
 
-    # Determine which meetings to compile
+    try:
+        listed = list_meetings()
+    except LegacyLayoutError as e:
+        print(e, file=sys.stderr)
+        sys.exit(2)
+
+    all_meetings = [m for m in listed if not is_stub(m.summary)]
+
     if args.meeting:
-        target = MEETINGS_DIR / args.meeting
-        if not target.exists():
-            print(f"Error: meeting directory '{args.meeting}' not found in {MEETINGS_DIR}")
+        match = next((m for m in listed if m.id == args.meeting), None)
+        if match is None:
+            print(f"Error: no meeting with id '{args.meeting}'")
             sys.exit(1)
-        summaries = list_meeting_summaries(target)
-        if not summaries:
-            print(f"Error: no summary-*.md files in {target}")
+        if is_stub(match.summary):
+            print(f"Error: meeting '{args.meeting}' has no summary (stub)")
             sys.exit(1)
-        to_compile = [target]
+        to_compile = [match]
+    elif args.all:
+        to_compile = all_meetings
     else:
-        all_meetings = list_meeting_dirs()
-        if args.all:
-            to_compile = [d for d in all_meetings if list_meeting_summaries(d)]
-        else:
-            to_compile = []
-            for meeting_dir in all_meetings:
-                if not list_meeting_summaries(meeting_dir):
-                    continue
-                prev = state.get("meetings_ingested", {}).get(meeting_dir.name, {})
-                if not prev or prev.get("hash") != meeting_hash(meeting_dir):
-                    to_compile.append(meeting_dir)
+        ingested = state.get("meetings_ingested", {})
+        to_compile = [
+            m for m in all_meetings
+            if ingested.get(m.id, {}).get("hash") != meeting_hash(m)
+        ]
 
     if not to_compile:
         print("Nothing to compile - all meetings are up to date.")
         return
 
     print(f"{'[DRY RUN] ' if args.dry_run else ''}Meetings to compile ({len(to_compile)}):")
-    for d in to_compile:
-        summaries = list_meeting_summaries(d)
-        print(f"  - {d.name} ({len(summaries)} summary file(s))")
+    for m in to_compile:
+        print(f"  - {m.id}")
 
     if args.dry_run:
         return
 
     # Compile each meeting sequentially
     total_cost = 0.0
-    for i, meeting_dir in enumerate(to_compile, 1):
-        print(f"\n[{i}/{len(to_compile)}] Compiling {meeting_dir.name}...")
-        cost = asyncio.run(compile_meeting(meeting_dir, state))
+    for i, meeting in enumerate(to_compile, 1):
+        print(f"\n[{i}/{len(to_compile)}] Compiling {meeting.id}...")
+        cost = asyncio.run(compile_meeting(meeting, state))
         total_cost += cost
         print(f"  Done.")
 

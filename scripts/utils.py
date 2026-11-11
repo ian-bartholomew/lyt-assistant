@@ -5,6 +5,7 @@ import json
 import re
 from pathlib import Path
 
+import meetings
 from migration_lock import MigrationLockedError, lock_path, lock_status
 from config import (
     ARTICLE_SUBDIRS,
@@ -214,43 +215,20 @@ def list_docs() -> list[Path]:
 # ── Meeting helpers ──────────────────────────────────────────────────
 
 
-def list_meeting_dirs() -> list[Path]:
-    """List meeting directories matching YYYY-MM-DD-* pattern."""
-    if not MEETINGS_DIR.exists():
-        return []
-    return sorted(
-        d for d in MEETINGS_DIR.iterdir()
-        if d.is_dir() and re.match(r"\d{4}-\d{2}-\d{2}-", d.name)
-    )
+def list_meetings(since: str | None = None) -> list[meetings.Meeting]:
+    """List meetings under MEETINGS_DIR. Raises LegacyLayoutError on pre-3.0 folders."""
+    return meetings.list_meetings(MEETINGS_DIR, since)
 
 
-def list_meeting_summaries(meeting_dir: Path) -> list[Path]:
-    """List summary-*.md files in a meeting directory."""
-    return sorted(meeting_dir.glob("summary-*.md"))
+def read_meeting_metadata(meeting: meetings.Meeting) -> dict:
+    """Frontmatter of a meeting summary. Returns {} if it has none."""
+    text = meeting.summary.read_text(encoding="utf-8")
+    return meetings.parse_frontmatter(text)
 
 
-def read_meeting_metadata(meeting_dir: Path) -> dict:
-    """Read _metadata.json from a meeting directory. Returns {} if missing."""
-    meta_file = meeting_dir / "_metadata.json"
-    if not meta_file.exists():
-        return {}
-    try:
-        return json.loads(meta_file.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return {}
-
-
-def meeting_hash(meeting_dir: Path) -> str:
-    """SHA-256 hash of all summary files in a meeting (first 16 hex chars).
-
-    Summaries are sorted by name and concatenated before hashing,
-    so the hash is stable regardless of filesystem ordering.
-    """
-    summaries = list_meeting_summaries(meeting_dir)
-    if not summaries:
-        return ""
-    combined = b"".join(s.read_bytes() for s in summaries)
-    return hashlib.sha256(combined).hexdigest()[:16]
+def meeting_hash(meeting: meetings.Meeting) -> str:
+    """SHA-256 of the summary file (first 16 hex chars)."""
+    return meetings.summary_hash(meeting.summary)
 
 
 # ── Index helpers ─────────────────────────────────────────────────────
