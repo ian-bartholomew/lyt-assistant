@@ -4,6 +4,7 @@ Builds the plan and the final bytes of every file in memory. Reads the vault and
 state only; writing is done elsewhere. Stdlib only; never import config.py.
 """
 
+import argparse
 import datetime
 import fnmatch
 import hashlib
@@ -720,3 +721,148 @@ def build_plan(vault: Path, state_dir: Path) -> tuple:
 
 def plan_json(plan: dict) -> str:
     return json.dumps(plan, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+
+
+_REFUSE_COMM = ("claude", "codex", "obsidian")
+_REFUSE_COMM_PREFIX = ("obsidian helper", "claude helper")
+_REFUSE_ARGS = ("flush.py", "compile.py", "compile-meetings.py", "meeting_action_items.py", "meetings.py write")
+
+
+def _ps_table(output: str) -> dict:
+    table = {}
+    for line in output.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            table[int(parts[0])] = parts[1]
+    return table
+
+
+def default_process_check(ps_output: Optional[tuple] = None) -> list:
+    if ps_output is None:
+        ps_output = tuple(
+            subprocess.run(["ps", "-axww", "-o", f"pid=,{col}="], capture_output=True, text=True).stdout
+            for col in ("comm", "args")
+        )
+    comms, args = _ps_table(ps_output[0]), _ps_table(ps_output[1])
+    own = os.getpid()
+    reasons = []
+    for pid in sorted(comms):
+        if pid == own:
+            continue
+        name = os.path.basename(comms[pid])
+        lowered = name.lower()
+        argline = args.get(pid, "")
+        words = argline.split()
+        first = os.path.basename(words[0]).lower() if words else ""
+        if (
+            lowered in _REFUSE_COMM
+            or lowered.startswith(_REFUSE_COMM_PREFIX)
+            or first in ("claude", "codex")
+            or any(marker in argline for marker in _REFUSE_ARGS)
+        ):
+            reasons.append(f"{name} (pid {pid})")
+    return reasons
+
+
+def _valid_dir(label: str, value: str) -> Path:
+    if not value:
+        raise Refusal(f"{label} is empty")
+    path = Path(value)
+    if not path.is_absolute():
+        raise Refusal(f"{label} must be an absolute path: {value}")
+    if not path.is_dir():
+        raise Refusal(f"{label} is not an existing directory: {value}")
+    return path
+
+
+def _overlaps(a: Path, b: Path) -> bool:
+    return a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def _real_vault() -> Path:
+    home = Path.home()
+    config = home / ".local" / "share" / "lyt-assistant" / "vault-config.json"
+    try:
+        configured = json.loads(config.read_text()).get("vault_dir")
+    except (OSError, ValueError, AttributeError):
+        configured = None
+    return Path(configured if configured else home / "Documents" / "Work").resolve()
+
+
+def _check_env(environ: dict, vault: Path, state_dir: Path) -> None:
+    for name, flag in (("MEMORY_VAULT_DIR", vault), ("LYT_STATE_DIR", state_dir)):
+        value = environ.get(name)
+        if value and Path(value).resolve() != flag.resolve():
+            raise Refusal(f"{name}={value} does not match the flag ({flag})")
+
+
+def _print_report(plan: dict) -> None:
+    print("counts " + json.dumps(plan["counts"], sort_keys=True))
+    sections = (
+        ("rewrites", [dict(file=f, **r) for f, rs in plan["rewrites"].items() for r in rs]),
+        ("ignored references", plan["ignored"]),
+        ("anchors dropped", plan["anchors_dropped"]["entries"]),
+        ("action-item moves", plan["action_item_moves"]),
+        ("hash refreshes", plan["hash_refresh"]),
+        ("hash mismatches", plan["hash_unchanged_mismatch"]),
+        ("frozen_hash_check", [plan["frozen_hash_check"]]),
+        ("dirty_files", plan["dirty_files"]),
+    )
+    for title, entries in sections:
+        print(f"{title} ({len(entries)})")
+        for entry in entries:
+            print("  " + json.dumps(entry, sort_keys=True, ensure_ascii=False))
+
+
+def run_cli(argv: list, *, environ: dict, process_check) -> int:
+    parser = argparse.ArgumentParser(prog="migrate-meetings-layout")
+    parser.add_argument("--vault", required=True)
+    parser.add_argument("--state-dir", required=True)
+    parser.add_argument("--log-dir")
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--rehearsal", action="store_true")
+    parser.add_argument("--check-preconditions", action="store_true")
+    try:
+        opts = parser.parse_args(argv)
+    except SystemExit as exit_:
+        return exit_.code if isinstance(exit_.code, int) else 1
+
+    try:
+        vault = _valid_dir("--vault", opts.vault)
+        state_dir = _valid_dir("--state-dir", opts.state_dir)
+        if _overlaps(vault.resolve(), state_dir.resolve()):
+            raise Refusal("--vault and --state-dir must not overlap")
+        _check_env(environ, vault, state_dir)
+        log_dir = Path(opts.log_dir) if opts.log_dir else Path.home() / ".local" / "share" / "lyt-assistant-migration"
+        if not log_dir.is_absolute():
+            raise Refusal(f"--log-dir must be an absolute path: {log_dir}")
+        for label, root in (("vault", vault), ("state dir", state_dir)):
+            if log_dir.resolve().is_relative_to(root.resolve()):
+                raise Refusal(f"--log-dir must not be inside the {label}: {log_dir}")
+        if opts.rehearsal:
+            real_state = (Path.home() / ".local" / "share" / "lyt-assistant").resolve()
+            if vault.resolve() == _real_vault():
+                raise Refusal("--rehearsal refuses the real vault")
+            if state_dir.resolve() == real_state:
+                raise Refusal("--rehearsal refuses the real state dir")
+
+        if opts.check_preconditions:
+            reasons = process_check()
+            for reason in reasons:
+                print(reason)
+            return 1 if reasons else 0
+        if opts.apply:
+            raise Refusal("--apply is not implemented")
+
+        plan, _ = build_plan(vault, state_dir)
+    except Refusal as refusal:
+        print(f"refused: {refusal}", file=sys.stderr)
+        return 1
+
+    _print_report(plan)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / "plan.json").write_text(plan_json(plan), encoding="utf-8")
+    stamp = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    with open(log_dir / "migration.log", "a", encoding="utf-8") as log:
+        log.write(f"{stamp} dry-run counts={json.dumps(plan['counts'], sort_keys=True)}\n")
+    return 0

@@ -1,6 +1,9 @@
+import contextlib
 import importlib.util
+import io
 import json
 import os
+import shutil
 import sys
 import unittest
 from pathlib import Path
@@ -586,6 +589,134 @@ class RefusalTest(unittest.TestCase):
             plan, _ = mm.build_plan(vault, state)
         entry = next(m for m in plan["meetings"] if m["id"] == KICKOFF)
         self.assertIn(f"meetings/{KICKOFF}/.DS_Store", entry["deleted"])
+
+
+def hash_tree(root: Path) -> dict:
+    return {
+        str(p.relative_to(root)): p.read_bytes()
+        for p in sorted(root.rglob("*"))
+        if p.is_file() and ".git" not in p.relative_to(root).parts
+    }
+
+
+class CliTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.vault, self.state = build_vault(self.root, git=False)
+        self.log = self.root / "logs"
+        self.out = io.StringIO()
+
+    def run_cli(self, extra=(), environ=None, process_check=lambda: [], vault=None, state=None, log=True):
+        argv = ["--vault", str(self.vault if vault is None else vault),
+                "--state-dir", str(self.state if state is None else state)]
+        if log:
+            argv += ["--log-dir", str(self.log)]
+        with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.out):
+            return mm.run_cli(argv + list(extra), environ=environ or {}, process_check=process_check)
+
+    def test_dry_run_writes_plan_and_log(self):
+        before = (hash_tree(self.vault), hash_tree(self.state))
+        self.assertEqual(self.run_cli(), 0)
+        plan, _ = mm.build_plan(self.vault, self.state)
+        self.assertEqual((self.log / "plan.json").read_text(), mm.plan_json(plan))
+        self.assertIn("dry-run counts=", (self.log / "migration.log").read_text())
+        self.assertEqual(before, (hash_tree(self.vault), hash_tree(self.state)))
+        self.assertTrue(self.out.getvalue().startswith("counts"))
+
+    def test_log_appends_one_line_per_run(self):
+        self.run_cli()
+        self.run_cli()
+        self.assertEqual(len((self.log / "migration.log").read_text().splitlines()), 2)
+
+    def test_env_mismatch_refuses(self):
+        self.assertEqual(self.run_cli(environ={"MEMORY_VAULT_DIR": "/elsewhere"}), 1)
+        self.assertEqual(self.run_cli(environ={"LYT_STATE_DIR": "/elsewhere"}), 1)
+        self.assertFalse(self.log.exists())
+
+    def test_env_match_passes(self):
+        env = {"MEMORY_VAULT_DIR": str(self.vault), "LYT_STATE_DIR": str(self.state)}
+        self.assertEqual(self.run_cli(environ=env), 0)
+
+    def test_bad_paths_refuse(self):
+        inside = self.vault / "state"
+        inside.mkdir()
+        cases = [
+            dict(vault=""),
+            dict(vault="vault"),
+            dict(vault=self.root / "missing"),
+            dict(state=inside),
+            dict(state=self.root),
+        ]
+        for case in cases:
+            self.assertEqual(self.run_cli(**case), 1, case)
+        self.assertFalse(self.log.exists())
+
+    def test_log_dir_inside_vault_or_state_refuses(self):
+        for target in (self.vault, self.state):
+            self.log = target / "logs"
+            self.assertEqual(self.run_cli(), 1)
+            self.assertFalse(self.log.exists())
+
+    def test_log_dir_string_prefix_sibling_is_allowed(self):
+        self.log = Path(str(self.vault) + "-logs")
+        self.addCleanup(lambda: shutil.rmtree(self.log, ignore_errors=True))
+        self.assertEqual(self.run_cli(), 0)
+
+    def test_check_preconditions_only_reports(self):
+        rc = self.run_cli(["--check-preconditions"], process_check=lambda: ["claude (pid 1)"])
+        self.assertEqual(rc, 1)
+        self.assertIn("claude (pid 1)", self.out.getvalue())
+        self.assertFalse(self.log.exists())
+        self.assertFalse((self.state / "migration.lock").exists())
+        self.assertEqual(self.run_cli(["--check-preconditions"]), 0)
+        self.assertFalse(self.log.exists())
+
+    def test_apply_not_implemented(self):
+        self.assertEqual(self.run_cli(["--apply"]), 1)
+        self.assertIn("not implemented", self.out.getvalue())
+
+    def test_refusal_exits_1(self):
+        (self.vault / "meetings" / KICKOFF / "extra.bin").write_bytes(b"x")
+        self.assertEqual(self.run_cli(), 1)
+
+    def test_rehearsal_refuses_real_paths(self):
+        home = self.root / "home"
+        cfg = home / ".local" / "share" / "lyt-assistant"
+        cfg.mkdir(parents=True)
+        (cfg / "vault-config.json").write_text(json.dumps({"vault_dir": str(self.vault)}))
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            self.assertEqual(self.run_cli(["--rehearsal"]), 1)
+            self.assertEqual(self.run_cli(["--rehearsal"], state=cfg), 1)
+        self.assertFalse(self.log.exists())
+
+    def test_rehearsal_refuses_default_real_vault(self):
+        home = self.root / "home"
+        (home / "Documents" / "Work").mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            self.assertEqual(self.run_cli(["--rehearsal"], vault=home / "Documents" / "Work"), 1)
+
+    def test_rehearsal_allows_other_paths(self):
+        home = self.root / "home"
+        home.mkdir()
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            self.assertEqual(self.run_cli(["--rehearsal"]), 0)
+
+    def test_process_check_parses_ps(self):
+        comm = ("  1 /Applications/Obsidian.app/Contents/MacOS/Obsidian\n"
+                "  2 /Applications/Obsidian.app/Contents/Frameworks/Obsidian Helper (Renderer).app/Contents/MacOS/Obsidian Helper (Renderer)\n"
+                f" {os.getppid()} claude\n 7 /usr/bin/python3\n 8 node\n 9 /Users/x/.codex/bin/codex\n"
+                f" {os.getpid()} python3\n")
+        args = ("  1 Obsidian\n  2 Obsidian Helper (Renderer) --type=renderer\n"
+                f" {os.getppid()} claude --resume\n 7 python3 compile.py\n 8 /usr/local/bin/claude\n 9 codex app-server\n"
+                f" {os.getpid()} python3 migrate-meetings-layout.py\n")
+        reasons = mm.default_process_check((comm, args))
+        self.assertEqual(len(reasons), 6)
+        self.assertFalse(any(f"(pid {os.getpid()})" in r for r in reasons))
+
+    def test_process_check_clean(self):
+        self.assertEqual(mm.default_process_check(("  7 /usr/bin/python3\n", "  7 python3 foo.py\n")), [])
 
 
 if __name__ == "__main__":
