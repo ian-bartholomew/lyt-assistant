@@ -157,12 +157,15 @@ The pre-scan snapshots every legacy meeting ID and builds the full old-to-new pa
 
 - `meetings/<id>/summary-<anything>.md`, and the same without `.md` (the wikilink form);
 - `meetings/<id>/transcript-<anything>.md`;
+- `meetings/<id>/_metadata.json` and the literal `meetings/<id>/summary-*.md` (old Obsidian workspace entries and compile-log `- Source:` lines), rewritten to the new summary path;
 - `meetings/<id>/` and `meetings/<id>`;
 - a bare wikilink `[[<id>]]`, with optional `#heading`, `#^block` and `|label` parts.
 
 The path patterns match wherever the path appears, so they cover wikilinks, Markdown links (`[text](meetings/<id>/...)`) and YAML `compiled_from` entries alike.
 
 Each is rewritten to the new summary path (or the transcript path, for transcript links), written as a full vault path so it resolves whatever Obsidian's link-format setting is. Headings and block anchors (`#...`, `^...`) are kept when the target file has them. A link redirected from a dropped file (a kickoff summary, a medium transcript) to the kept one loses any anchor the kept file doesn't have, and the dry run lists each one. If a `compiled_from` list ends up with the same path twice, collapse the duplicates.
+
+Any other glob or brace right after a snapshot path (`meetings/<id>/*`, `?`, `{a,b}`, `[...]`) isn't rewritten, so the dry run refuses it.
 
 Left alone, and listed in the dry run as ignored: strings that name no snapshot ID (the already-dangling `wiki/_log.md:7385` link, glob mentions like `meetings/2026-07-30-*/`, test-fixture paths in `docs/superpowers/plans/`), bare IDs in prose that aren't links (for example `(2026-08-17-platform-standup` in `_log.md`), and any old reference inside a transcript.
 
