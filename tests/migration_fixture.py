@@ -103,6 +103,7 @@ DAILY = """# 2026-05-11
 - Standup: [[2026-04-14-standup#Notes|n]]
 - Mentioned in passing (2026-04-14-standup
 - Transcript: [[meetings/2026-04-08-two-transcripts/transcript-medium|t]]
+- Format contract pinned to the `2026-04-14-standup/` reference output
 """
 
 LOG = """# Log

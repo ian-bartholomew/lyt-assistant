@@ -52,15 +52,19 @@ _ID = r"\d{4}-\d{2}-\d{2}-[a-z0-9-]+"
 _NAME = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*?"
 # A "." only ends a path when it ends the sentence, so "summary-v1.2.md" keeps its dots.
 _STOP_DOT = r"\.(?=\s|$)"
+_END_CHARS = r"[\s`'\")\]]"
+_PATH_END = rf"(?:$|{_END_CHARS}|[.,;:!?](?:$|{_END_CHARS}))"
 _LINK_RE = re.compile(
     rf"(?<![\w.-])meetings/(?P<pid>{_ID})/"
     rf"(?:(?P<kind>summary|transcript)-(?P<name>{_NAME})(?P<ext>\.md)?|(?P<alias>_metadata\.json|summary-\*\.md))"
     rf"(?=[#|\])\"'\s`,;:*>!?]|{_STOP_DOT}|$)"
     rf"|(?<![\w.-])meetings/(?P<fid>{_ID})(?:/(?![\w-]|\.(?!\s|$))|(?![\w/-]|\.(?!\s|$)))"
     rf"|\[\[(?P<bid>{_ID})(?P<banchor>#[^|\]]*)?(?=\||\]\])"
+    rf"|(?:^|(?<=[\s`'\"(\[]))(?P<rid>{_ID})/(?={_PATH_END})"
 )
-# A glob or brace right after a path means a file pattern, not a link. A "*" is emphasis only when one opens it too.
-_GLOB_NEXT_RE = re.compile(r"[*{\[]|\?(?!\s|$)")
+# A glob or brace right after a path means a file pattern, not a link.
+_GLOB_NEXT_RE = re.compile(rf"[{{\[]|\?(?!{_PATH_END})")
+_STARS_END_RE = re.compile(rf"\*+(?=\||{_PATH_END})")
 # Any snapshot ID used as a path; a hit no link rewrite covers is refused.
 _NET_RE = re.compile(rf"(?<![\w.-])meetings/(?P<a>{_ID})(?![A-Za-z0-9_])(?P<slash>/)?|(?<![\w-])(?P<b>{_ID})/")
 _NET_TAIL_RE = re.compile(r"[^\s)\]|\"'`>*,;:!?#]*")
@@ -150,16 +154,26 @@ def _matches(name: str, patterns) -> bool:
 
 
 def _ident(match) -> str:
-    return match.group("pid") or match.group("fid") or match.group("bid")
+    return match.group("pid") or match.group("fid") or match.group("bid") or match.group("rid")
+
+
+def _is_pattern(line: str, match) -> bool:
+    start, end = match.span()
+    if line[end : end + 1] != "*":
+        return bool(_GLOB_NEXT_RE.match(line, end))
+    # A "*" closes emphasis only when nothing path-like follows it, and either a "*" opens
+    # right before the path or the path ends in a full file name and the closer is "**".
+    stars = _STARS_END_RE.match(line, end)
+    if not stars:
+        return True
+    full_name = bool(match.group("ext") or match.group("alias"))
+    return not (line[start - 1 : start] == "*" or (full_name and len(stars.group(0)) >= 2))
 
 
 def _link_matches(line: str):
     for match in _LINK_RE.finditer(line):
-        start, end = match.span()
-        if not match.group("bid") and _GLOB_NEXT_RE.match(line, end):
-            if not (line[end] == "*" and line[start - 1 : start] == "*"):
-                continue
-        yield match
+        if match.group("bid") or not _is_pattern(line, match):
+            yield match
 
 
 def _inside_wikilink(line: str, pos: int) -> bool:
@@ -208,7 +222,7 @@ def _rewrite_line(line: str, id_map: dict) -> tuple:
         else:
             start, end = match.start(), match.end()
             inside = _inside_wikilink(line, start)
-            alias = bool(match.group("alias"))
+            alias = bool(match.group("alias") or match.group("rid"))
             kind = match.group("kind") or ("summary" if alias else "folder")
             stem = f"{kind}-{match.group('name')}" if match.group("kind") else None
             had_md, anchor = bool(match.group("ext")) or alias, ""

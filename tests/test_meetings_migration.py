@@ -118,6 +118,7 @@ class PlanTest(unittest.TestCase):
         self.assertIn("[[meetings/2026/04/14/standup#Notes|n]]", d)
         self.assertIn("(2026-04-14-standup", d)
         self.assertIn("[[meetings/2026/04/08/two-transcripts.transcript|t]]", d)
+        self.assertIn("pinned to the `meetings/2026/04/14/standup.md` reference output", d)
         workspace = self.out[".obsidian/workspace.json"].decode()
         self.assertIn("meetings/2026/04/06/kickoff.md", workspace)
         self.assertIn("meetings/2026/04/14/standup.md", workspace)
@@ -405,6 +406,58 @@ class RewriteLinksTest(unittest.TestCase):
                 self.assertEqual(self.rewrite(text), text)
                 with self.assertRaises(mm.Refusal):
                     mm._ignored_refs(text, set(self.ids), False, "x.md")
+
+    def test_standalone_bare_id_folder(self):
+        new = "meetings/2026/04/14/standup.md"
+        self.check(
+            {
+                f"pinned to the `{STANDUP}/` reference output": f"pinned to the `{new}` reference output",
+                f"{STANDUP}/ at line start": f"{new} at line start",
+                f"see ({STANDUP}/)": f"see ({new})",
+                f'see "{STANDUP}/"': f'see "{new}"',
+                f"see [{STANDUP}/]": f"see [{new}]",
+                f"see {STANDUP}/.": f"see {new}.",
+                f"see {STANDUP}/, then": f"see {new}, then",
+                f"see '{STANDUP}/'": f"see '{new}'",
+            }
+        )
+
+    def test_bare_id_with_more_path_still_refuses(self):
+        for text in (
+            f"see {STANDUP}/summary-default.md",
+            f"see ../{STANDUP}/x",
+            f"see raw/{STANDUP}/",
+            f"see {STANDUP}/#Notes",
+            f"see {STANDUP}/.hidden",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.rewrite(text), text)
+                with self.assertRaises(mm.Refusal):
+                    mm._ignored_refs(text, set(self.ids), False, "x.md")
+        self.assertEqual(self.rewrite(f"see x{STANDUP}/"), f"see x{STANDUP}/")
+
+    def test_star_after_partial_name_refuses(self):
+        for text in (
+            f"*meetings/{KICKOFF}/summary-def*.md",
+            f"**meetings/{KICKOFF}/summary-def**.md",
+            f"ls meetings/{KICKOFF}/summary-default.md*",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.rewrite(text), text)
+                with self.assertRaises(mm.Refusal):
+                    mm._ignored_refs(text, set(self.ids), False, "x.md")
+
+    def test_bold_closer_and_question_mark_after_full_path(self):
+        path = f"meetings/{KICKOFF}/summary-default.md"
+        new = "meetings/2026/04/06/kickoff.md"
+        self.check(
+            {
+                f"**see {path}**": f"**see {new}**",
+                f"**see {path}**.": f"**see {new}**.",
+                f"(is it {path}?)": f"(is it {new}?)",
+                f"is it {path}? yes": f"is it {new}? yes",
+            }
+        )
 
     def test_sentence_ending_period(self):
         self.check(
