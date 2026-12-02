@@ -5,6 +5,17 @@ All notable changes to the LYT Assistant plugin will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.0.0 (2026-12-02)
+
+- BREAKING: meetings move from `meetings/YYYY-MM-DD-<slug>/` folders to
+  `meetings/YYYY/MM/DD/<slug>.md` (summary with metadata in frontmatter) plus
+  `<slug>.transcript.md`. Run `scripts/migrate-meetings-layout.py` once (dry
+  run, then `--apply`) before updating. See
+  docs/superpowers/specs/2026-11-09-meetings-date-hierarchy-design.md (#41).
+- Migration lock: hooks, compile, flush, meeting-ingest and
+  meeting-action-items refuse to write while a migration lock is present.
+- hooks: extract Codex transcripts in session-end and pre-compact (#40).
+
 ## 2.18.2 (2026-08-21)
 
 - config: disable Honcho message capture in the vault-rooted Claude Code
