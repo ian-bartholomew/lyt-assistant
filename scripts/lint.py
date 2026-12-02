@@ -16,6 +16,8 @@ import asyncio
 from pathlib import Path
 
 from config import REPORTS_DIR, VAULT_DIR, WIKI_DIR, _is_external_vault, now_iso, today_iso
+from config import STATE_DIR
+from migration_lock import exit_if_locked
 from utils import (
     _normalize_wikilink,
     count_inbound_links,
@@ -258,6 +260,7 @@ def generate_report(all_issues: list[dict]) -> str:
 
 
 def main():
+    exit_if_locked(STATE_DIR, "lint.py")
     parser = argparse.ArgumentParser(description="Lint the knowledge base")
     parser.add_argument(
         "--structural-only",

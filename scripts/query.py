@@ -17,6 +17,8 @@ import asyncio
 from pathlib import Path
 
 from config import INDEX_FILE, LOG_FILE, QA_DIR, VAULT_DIR, WIKI_DIR, _is_external_vault, now_iso, today_iso
+from config import STATE_DIR
+from migration_lock import exit_if_locked
 from utils import load_state, read_all_wiki_content, save_state
 
 
@@ -156,6 +158,7 @@ consulting the knowledge base below.
 
 
 def main():
+    exit_if_locked(STATE_DIR, "query.py")
     parser = argparse.ArgumentParser(description="Query the personal knowledge base")
     parser.add_argument("question", help="The question to ask")
     parser.add_argument(

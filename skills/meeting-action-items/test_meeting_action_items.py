@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Tests for meeting_action_items.py. Run: python3 test_meeting_action_items.py"""
-import json, subprocess, sys, tempfile
+import json, os, subprocess, sys, tempfile
 from pathlib import Path
+
+# Subprocesses inherit this, so no test ever reads the real state dir.
+_STATE_DIR = tempfile.mkdtemp(prefix="lyt-test-state-")
+os.environ["LYT_STATE_DIR"] = _STATE_DIR
 
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
@@ -546,6 +550,96 @@ def test_apply_dedup_batch_self():
         res = {r["key"]: r["outcome"] for r in json.loads(out.stdout)["results"]}
         assert res["a"] == "created"
         assert res["b"] == "duplicate"      # matched the just-created sibling
+
+
+def _run(args, vault, state_dir, stdin=None):
+    import os
+    env = {**os.environ, "LYT_STATE_DIR": str(state_dir)}
+    return subprocess.run(
+        [sys.executable, str(HERE / "meeting_action_items.py"),
+         "--vault", str(vault)] + args,
+        input=stdin, capture_output=True, text=True, env=env)
+
+
+def _vault_copy(td_dir):
+    import shutil
+    vault = Path(td_dir) / "vault"
+    shutil.copytree(HERE / "test-fixtures" / "vault", vault)
+    return vault
+
+
+def test_list_legacy_folder_exits_2():
+    with tempfile.TemporaryDirectory() as td_dir:
+        vault = _vault_copy(td_dir)
+        (vault / "meetings" / "2026-06-03-old").mkdir()
+        out = _run(["list", "--since", "2026-06-01"], vault, Path(td_dir) / "st")
+        assert out.returncode == 2, out.stderr
+        assert "migrat" in out.stderr.lower()
+
+
+def test_apply_exits_3_when_locked():
+    with tempfile.TemporaryDirectory() as td_dir:
+        vault = _vault_copy(td_dir)
+        state_dir = Path(td_dir) / "st"
+        state_dir.mkdir()
+        (state_dir / "migration.lock").write_text("not-a-pid")
+        state_file = vault / ".lyt-assistant" / "_action-item-state.json"
+        before = state_file.read_bytes()
+        out = _run(["apply", "--dry-run"], vault, state_dir,
+                   stdin=json.dumps({"auto_checked": [], "decisions": []}))
+        assert out.returncode == 3, out.stderr
+        assert "lock" in out.stderr.lower()
+        assert state_file.read_bytes() == before
+
+
+def test_apply_lock_check_expands_state_dir_like_config():
+    import os
+    with tempfile.TemporaryDirectory() as td_dir:
+        vault = _vault_copy(td_dir)
+        state_dir = Path(td_dir) / "st"
+        state_dir.mkdir()
+        (state_dir / "migration.lock").write_text("not-a-pid")
+        env = {**os.environ, "HOME": td_dir, "LYT_STATE_DIR": " ~/st \n"}
+        out = subprocess.run(
+            [sys.executable, str(HERE / "meeting_action_items.py"),
+             "--vault", str(vault), "apply", "--dry-run"],
+            input=json.dumps({"auto_checked": [], "decisions": []}),
+            capture_output=True, text=True, env=env)
+        assert out.returncode == 3, out.stderr
+
+
+def test_apply_legacy_folder_exits_2_and_keeps_last_run():
+    with tempfile.TemporaryDirectory() as td_dir:
+        vault = _vault_copy(td_dir)
+        (vault / "meetings" / "2026-06-03-old").mkdir()
+        state_file = vault / ".lyt-assistant" / "_action-item-state.json"
+        before = state_file.read_bytes()
+        out = _run(["apply", "--dry-run"], vault, Path(td_dir) / "st",
+                   stdin=json.dumps({"auto_checked": [], "decisions": []}))
+        assert out.returncode == 2, out.stderr
+        assert "migrat" in out.stderr.lower()
+        assert state_file.read_bytes() == before
+
+
+def test_extract_text_matches_path_version():
+    meetings = sorted((HERE / "test-fixtures" / "vault" / "meetings").rglob("*.md"))
+    assert meetings
+    for p in meetings:
+        assert mai.extract_action_items_text(p.read_text()) == \
+            mai.extract_action_items(p)
+
+
+def test_list_keys_unchanged_after_layout_move():
+    with tempfile.TemporaryDirectory() as td_dir:
+        out = _run(["list", "--since", "2026-06-01"],
+                   HERE / "test-fixtures" / "vault", Path(td_dir) / "st")
+        assert out.returncode == 0, out.stderr
+        item = next(p for p in json.loads(out.stdout)["pending"]
+                    if "quarterly report" in p["raw"])
+        raw = "- [ ] **Ian:** Write the quarterly report by Friday"
+        assert item["key"] == mai.key_for(
+            "2026-06-01-standup", mai.normalize(raw))
+        assert item["meeting_dir"] == "2026-06-01-standup"
 
 
 if __name__ == "__main__":

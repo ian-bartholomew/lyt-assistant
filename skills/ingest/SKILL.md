@@ -43,7 +43,7 @@ This skill operates on a Karpathy-style LLM wiki vault:
 | `wiki/_index.md` | LLM | Master index |
 | `wiki/_log.md` | LLM | Activity log |
 | `projects/` | Both | Active project workspaces |
-| `meetings/` | User | Meeting recordings/transcripts |
+| `meetings/` | User | Meetings: `YYYY/MM/DD/<slug>.md` plus `<slug>.transcript.md` |
 | `archive/` | Stale | Superseded content |
 
 ## Workflow Overview
@@ -108,7 +108,7 @@ For each .md file in wiki/concepts/, wiki/guides/, wiki/company/, wiki/learning/
 Build a compact one-line-per-article index:
 
 ```
-concepts/karpenter.md | Karpenter | domain: [infrastructure, kubernetes] | compiled_from: [meetings/2026-04-14-karpenter/summary-default.md, ...] | related: [[eks-runbook]], [[karpenter-migration]]
+concepts/karpenter.md | Karpenter | domain: [infrastructure, kubernetes] | compiled_from: [meetings/2026/04/14/karpenter.md, ...] | related: [[eks-runbook]], [[karpenter-migration]]
 concepts/circuit-breaker-pattern.md | Circuit Breaker Pattern | domain: [sre, resilience] | compiled_from: [raw/daily/2026-04-21.md] | related: [[bulkhead-pattern]], [[retry-with-backoff]]
 ...
 ```
@@ -198,7 +198,7 @@ Read the source file and determine:
 | `raw/internal_learnings/` | Internal team threads | Extract technical knowledge, architectural decisions, and team conventions. Focus on "Takeaway" sections. Create `company/` articles for org-specific patterns, `concepts/` for technical knowledge. |
 | `raw/docs/` | Documents/proposals | Capture the problem statement, proposed solution, trade-offs, and decisions made. Don't just describe — extract the reasoning. |
 | `raw/daily_notes/` | Brief work notes | These are typically thin. Prefer updating existing articles over creating new ones. Only create a new article if the note introduces a genuinely new concept. |
-| `meetings/` | Meeting summaries | Extract actionable decisions and technical knowledge. Skip social/scheduling chatter. Group by topic, not by meeting. |
+| `meetings/` | Meeting summaries (`meetings/YYYY/MM/DD/<slug>.md`, transcripts are `<slug>.transcript.md`) | Extract actionable decisions and technical knowledge. Skip social/scheduling chatter. Group by topic, not by meeting. |
 
 **Classification rules:**
 

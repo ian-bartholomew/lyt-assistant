@@ -42,6 +42,8 @@ from config import (
     now_iso,
     today_iso,
 )
+from config import STATE_DIR
+from migration_lock import exit_if_locked
 from utils import (
     file_hash,
     list_clippings,
@@ -501,6 +503,7 @@ def _collect_files(source_name: str, source_type: dict, state: dict, force_all: 
 
 
 def main():
+    exit_if_locked(STATE_DIR, "compile.py")
     parser = argparse.ArgumentParser(description="Compile raw sources into knowledge articles")
     parser.add_argument("--all", action="store_true", help="Force recompile all sources")
     parser.add_argument("--file", type=str, help="Compile a specific source file")

@@ -25,6 +25,10 @@ import unicodedata
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import meetings  # noqa: E402
+import migration_lock  # noqa: E402
+
 DEFAULT_VAULT = Path.home() / "Documents" / "Work"
 STATE_REL = Path(".lyt-assistant") / "_action-item-state.json"
 
@@ -191,10 +195,14 @@ HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 
 
 def extract_action_items(summary_path: Path) -> list[str]:
+    return extract_action_items_text(
+        summary_path.read_text(encoding="utf-8", errors="replace"))
+
+
+def extract_action_items_text(text: str) -> list[str]:
     """Bullets under the Action Items heading (case-insensitive; optional
     bold markers and leading section number), until the next heading/EOF."""
     bullets, inside = [], False
-    text = summary_path.read_text(encoding="utf-8", errors="replace")
     for line in text.splitlines():
         m = HEADING_RE.match(line)
         if m:
@@ -247,22 +255,19 @@ def cmd_list(args) -> int:
     vault = Path(args.vault)
     state = load_state(vault / STATE_REL)
     start = compute_window(args, state)
-    meetings_dir = vault / "meetings"
     pending, auto_checked, filtered = [], [], 0
     meetings_scanned = 0
-    dirs = sorted(meetings_dir.iterdir()) if meetings_dir.exists() else []
-    for d in dirs:
-        name = d.name
-        if not re.match(r"^\d{4}-\d{2}-\d{2}-", name) or name[:10] < start:
+    try:
+        found = meetings.list_meetings(vault / "meetings", since=start)
+    except meetings.LegacyLayoutError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    for m in found:
+        if meetings.is_stub(m.summary):
             continue
-        summary = d / "summary-default.md"
-        if not summary.exists():
-            cands = sorted(d.glob("summary-*.md"))
-            if not cands:
-                continue
-            summary = cands[0]
+        name = m.id
         meetings_scanned += 1
-        for raw in extract_action_items(summary):
+        for raw in extract_action_items(m.summary):
             norm = normalize(raw)
             if not norm:
                 continue
@@ -396,6 +401,19 @@ def fetch_open_titles(dry_run: bool) -> list[str]:
 
 def cmd_apply(args) -> int:
     vault = Path(args.vault)
+    legacy = meetings.find_legacy_dirs(vault / "meetings")
+    if legacy:
+        print(f"Legacy meeting folder found: {legacy[0]}. Run the meetings "
+              "migration first.", file=sys.stderr)
+        return 2
+    env_state = os.environ.get("LYT_STATE_DIR", "").strip()
+    state_dir = (Path(env_state).expanduser().resolve() if env_state
+                 else Path.home() / ".local" / "share" / "lyt-assistant")
+    if migration_lock.lock_status(state_dir) != "none":
+        print(f"Meetings migration lock present at "
+              f"{migration_lock.lock_path(state_dir)}; not running.",
+              file=sys.stderr)
+        return 3
     state_file = vault / STATE_REL
     state = load_state(state_file)
     try:

@@ -41,7 +41,7 @@ claude-memory-compiler/        # The compiler (code)
 │   └── repos/                 #   Reserved for repository-related content
 ├── wiki/                      # Layer 2: compiled knowledge (LLM-owned)
 ├── projects/                  # Active project workspaces
-├── meetings/                  # Meeting recordings and transcripts
+├── meetings/                  # Meetings: YYYY/MM/DD/<slug>.md + <slug>.transcript.md
 ├── output/                    # Generated reports, visualizations
 └── archive/                   # Completed projects, stale content
 ```
@@ -548,7 +548,7 @@ claude-memory-compiler/                  # Compiler repo (code)
 │   ├── learning/                        #   Books, courses, conferences
 │   └── qa/                              #   Filed Q&A answers
 ├── projects/                            # Active project workspaces
-├── meetings/                            # Meeting notes and transcripts
+├── meetings/                            # YYYY/MM/DD/<slug>.md summary + <slug>.transcript.md
 ├── output/                              # Generated reports
 └── archive/                             # Completed projects, stale content
 ```
